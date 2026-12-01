@@ -1,0 +1,6 @@
+{
+  "name": "Buscador e Extrator de Imagens Web",
+  "description": "Ferramenta para escanear sites e extrair todas as imagens e URLs com download individual, pacote ZIP e exportação direta com miniaturas para o Google Sheets.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
