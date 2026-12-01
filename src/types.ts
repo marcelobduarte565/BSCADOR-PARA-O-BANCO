@@ -13,6 +13,7 @@ export interface ExtractedImage {
   alt: string;
   caption?: string;
   nearestHeading?: string;
+  sourceCredit?: string;
   keywords?: string[];
   tagType: 'img' | 'srcset' | 'background' | 'svg' | 'link' | 'source' | 'meta' | 'a' | string;
   fileType: string;
@@ -43,18 +44,25 @@ export interface CrawlOptions {
 }
 
 export interface CrawlProgressData {
-  status: 'idle' | 'crawling' | 'paused' | 'completed' | 'error' | 'stopped';
+  status: 'idle' | 'crawling' | 'stopping' | 'paused' | 'completed' | 'error' | 'stopped';
   pagesCrawled: number;
+  pageLimit?: number;
   totalPagesQueued: number;
   currentPageUrl: string;
   totalImagesFound: number;
   uniqueImagesCount: number;
   logs: string[];
   errorMessage?: string;
+  interruptedAtPages?: number;
 }
 
 export interface CrawlStreamEvent {
   type: 'init' | 'page_start' | 'image_found' | 'image_updated' | 'images_finalized' | 'page_done' | 'log' | 'complete' | 'error';
   data?: any;
   progress?: CrawlProgressData;
+}
+
+export interface DriveFolderSelection {
+  id: string;
+  name: string;
 }

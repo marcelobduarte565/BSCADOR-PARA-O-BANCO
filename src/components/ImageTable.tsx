@@ -66,7 +66,7 @@ export const ImageTable: React.FC<ImageTableProps> = ({
         const matchesPage = img.pageUrl.toLowerCase().includes(query);
         const matchesPageTitle = (img.pageTitle || '').toLowerCase().includes(query);
         const matchesAiDesc = (img.aiDescription || '').toLowerCase().includes(query);
-        const matchesAiSource = (img.aiSource || '').toLowerCase().includes(query);
+        const matchesAiSource = (img.sourceCredit || img.aiSource || '').toLowerCase().includes(query);
 
         const baseKws =
           img.keywords ||
@@ -388,11 +388,12 @@ export const ImageTable: React.FC<ImageTableProps> = ({
                             {img.aiType || 'IA'}:
                           </span>
                           <span>{img.aiDescription}</span>
-                          {img.aiSource && (
-                            <span className="block text-[9px] text-indigo-700/80 mt-0.5">
-                              Fonte: {img.aiSource}
-                            </span>
-                          )}
+                        </div>
+                      )}
+
+                      {(img.sourceCredit || img.aiSource) && (
+                        <div className="text-[10px] text-emerald-700 truncate" title={img.sourceCredit || img.aiSource || ''}>
+                          <span className="font-semibold">Fonte:</span> {img.sourceCredit || img.aiSource}
                         </div>
                       )}
 

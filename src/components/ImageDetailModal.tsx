@@ -127,11 +127,15 @@ export const ImageDetailModal: React.FC<ImageDetailModalProps> = ({ image, onClo
                 )}
               </div>
               <p className="text-xs text-slate-800 leading-relaxed">{image.aiDescription}</p>
-              {image.aiSource && (
-                <p className="text-[11px] text-indigo-900/80">
-                  <strong>Fonte visível:</strong> {image.aiSource}
-                </p>
-              )}
+            </div>
+          )}
+
+          {(image.sourceCredit || image.aiSource) && (
+            <div className="bg-emerald-50/70 p-2.5 rounded-lg border border-emerald-200 text-xs text-emerald-900">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-700 block mb-0.5">
+                Fonte / Crédito
+              </span>
+              <span>{image.sourceCredit || image.aiSource}</span>
             </div>
           )}
 

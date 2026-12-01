@@ -23,7 +23,9 @@ const PORT = 3000;
 
 app.use(express.json({ limit: '10mb' }));
 
-// Cliente Gemini inicializado apenas no servidor
+// Controle de crawls ativos para suportar "Parar e finalizar" com pós-processamento
+const activeCrawls = new Map<string, { stopRequested: boolean }>();
+
 const getGeminiClient = () => {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
@@ -101,12 +103,17 @@ function normalizeImageKey(urlStr: string): string {
   try {
     const u = new URL(urlStr);
     u.hash = '';
-    // Trata http e https como iguais na chave de deduplicação
     u.protocol = 'http:';
     return u.href;
   } catch {
     return urlStr.split('#')[0].replace(/^https:\/\//i, 'http://');
   }
+}
+
+function isNonContentPageTitle(title: string): boolean {
+  const cleaned = cleanPageTitle(title).trim().toLowerCase();
+  if (!cleaned) return false;
+  return /^(anuncie|contato|pedidos|d[uú]vidas|fale\s+conosco)\b/i.test(cleaned);
 }
 
 function detectStaticBoilerplate(
@@ -135,6 +142,10 @@ function detectStaticBoilerplate(
     return { isBoilerplate: true, reason: 'Favicon do site' };
   }
 
+  if (pathname.includes('/imagens/home/') || lowerUrl.includes('/imagens/home/')) {
+    return { isBoilerplate: true, reason: 'Imagem da home (/imagens/home/)' };
+  }
+
   const junkPathPatterns = ['/produtos/', '/amazon/', '/banner', '/ads/', '/logo'];
   for (const pat of junkPathPatterns) {
     if (pathname.includes(pat) || lowerUrl.includes(pat)) {
@@ -152,10 +163,28 @@ function detectStaticBoilerplate(
   return { isBoilerplate: false };
 }
 
+function sanitizeCaption(rawCaption: string): string {
+  const trimmed = (rawCaption || '').replace(/\s+/g, ' ').trim();
+  if (!trimmed) return '';
+  if (trimmed === 'Imagem (Link <a>)') return '';
+  if (/\.(jpe?g|gif|png|webp)$/i.test(trimmed)) return '';
+  return trimmed;
+}
+
+function extractCreditFromText(text: string): string {
+  if (!text) return '';
+  const match = text.match(
+    /(?:^|[\s.;(\n])(?:Fonte|Crédito|Credito|Foto|Imagem)\s*:\s*([^\n.;!?]{2,200})/i
+  );
+  if (match && match[1]) {
+    return match[1].replace(/[\s,;:-]+$/, '').trim();
+  }
+  return '';
+}
+
 function extractNearestHeading($: cheerio.CheerioAPI, el: any): string {
   const $el = $(el);
 
-  // Procura heading dentro de ancestrais próximos (figure, article, section, div, td)
   const parents = $el.parents().toArray();
   for (const parent of parents) {
     const tagName = (parent as any).tagName?.toLowerCase();
@@ -173,40 +202,62 @@ function extractNearestHeading($: cheerio.CheerioAPI, el: any): string {
   return $('h2').first().text().replace(/\s+/g, ' ').trim();
 }
 
-function extractCaptionText($: cheerio.CheerioAPI, el: any): string {
+function extractCaptionAndCredit($: cheerio.CheerioAPI, el: any): { caption: string; sourceCredit: string } {
   const $el = $(el);
+  let rawCaption = '';
+  let nearbyText = '';
+
+  const cleanText = (node: cheerio.Cheerio<any>) =>
+    node.clone().find('script, style').remove().end().text().replace(/\s+/g, ' ').trim();
 
   // 1. <figcaption> dentro de <figure>
   const figure = $el.closest('figure');
   if (figure.length > 0) {
-    const figcap = figure.find('figcaption').first().text().replace(/\s+/g, ' ').trim();
+    const figcap = cleanText(figure.find('figcaption').first());
     if (figcap && figcap.length <= 200) {
-      return figcap;
+      rawCaption = figcap;
+    }
+    const figText = cleanText(figure);
+    if (figText && figText.length <= 300) {
+      nearbyText = figText;
     }
   }
 
-  // 2. Irmão imediato (seguinte ou anterior) com até 200 caracteres
-  const nextText = $el.next().clone().find('script, style').remove().end().text().replace(/\s+/g, ' ').trim();
-  if (nextText && nextText.length >= 3 && nextText.length <= 200) {
-    return nextText;
+  // 2. Irmãos imediatos e pai imediato
+  const nextText = cleanText($el.next());
+  if (!rawCaption && nextText && nextText.length >= 3 && nextText.length <= 200) {
+    rawCaption = nextText;
   }
 
-  const prevText = $el.prev().clone().find('script, style').remove().end().text().replace(/\s+/g, ' ').trim();
-  if (prevText && prevText.length >= 3 && prevText.length <= 200) {
-    return prevText;
+  const prevText = cleanText($el.prev());
+  if (!rawCaption && prevText && prevText.length >= 3 && prevText.length <= 200) {
+    rawCaption = prevText;
   }
 
-  // 3. Elemento pai imediato com até 200 caracteres
   const parent = $el.parent();
   const parentTag = (parent[0] as any)?.tagName?.toLowerCase();
-  if (parent.length > 0 && parentTag !== 'body' && parentTag !== 'html' && parentTag !== 'a') {
-    const parentText = parent.clone().find('script, style').remove().end().text().replace(/\s+/g, ' ').trim();
-    if (parentText && parentText.length >= 3 && parentText.length <= 200) {
-      return parentText;
+  if (parent.length > 0 && parentTag !== 'body' && parentTag !== 'html') {
+    const parentText = cleanText(parent);
+    if (!rawCaption && parentTag !== 'a' && parentText.length >= 3 && parentText.length <= 200) {
+      rawCaption = parentText;
+    }
+    if (!nearbyText && parentText.length <= 300) {
+      nearbyText = parentText;
+    } else if (!nearbyText) {
+      // Sobe no máximo um nível ou combina irmãos próximos até 300 chars
+      const combined = [prevText, nextText].filter(Boolean).join(' ').slice(0, 300);
+      if (combined) nearbyText = combined;
     }
   }
 
-  return '';
+  const caption = sanitizeCaption(rawCaption);
+  const sourceCredit =
+    extractCreditFromText(caption) ||
+    extractCreditFromText(nearbyText) ||
+    extractCreditFromText(nextText.slice(0, 300)) ||
+    extractCreditFromText(prevText.slice(0, 300));
+
+  return { caption, sourceCredit };
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -214,6 +265,18 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 // Health check
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
+});
+
+// Endpoint para "Parar e finalizar" preservando pós-processamento
+app.post('/api/crawl/stop', (req: Request, res: Response) => {
+  const crawlId = typeof req.body?.crawlId === 'string' ? req.body.crawlId : '';
+  const state = crawlId ? activeCrawls.get(crawlId) : undefined;
+  if (state) {
+    state.stopRequested = true;
+    res.json({ ok: true });
+  } else {
+    res.status(404).json({ ok: false, error: 'Varredura não encontrada ou já finalizada.' });
+  }
 });
 
 // Download image endpoint (com allowlist, bloqueio SSRF e filename*=UTF-8'')
@@ -419,7 +482,6 @@ app.post('/api/describe', async (req: Request, res: Response) => {
     }
   };
 
-  // Executa com concorrência limitada (3 em paralelo)
   const results: any[] = new Array(uniqueUrls.length);
   let cursor = 0;
   const workers = Array.from({ length: Math.min(3, uniqueUrls.length) }, async () => {
@@ -433,7 +495,7 @@ app.post('/api/describe', async (req: Request, res: Response) => {
   res.json({ results });
 });
 
-// Export directly to Google Sheets via Google Sheets API v4
+// Export directly to Google Sheets (com suporte opcional a pasta/Shared Drive via Drive API)
 app.post('/api/export-sheets', async (req: Request, res: Response) => {
   const authHeader = req.headers.authorization;
   const token = authHeader?.startsWith('Bearer ') ? authHeader.substring(7) : null;
@@ -443,7 +505,7 @@ app.post('/api/export-sheets', async (req: Request, res: Response) => {
     return;
   }
 
-  const { images, title } = req.body;
+  const { images, title, folderId, folderName } = req.body;
   if (!Array.isArray(images) || images.length === 0) {
     res.status(400).json({ error: 'Nenhuma imagem enviada para exportação.' });
     return;
@@ -457,53 +519,150 @@ app.post('/api/export-sheets', async (req: Request, res: Response) => {
         minute: '2-digit',
       })}`;
 
-    // 1. Create a new Spreadsheet with 2 tabs: "Imagens Extraídas" e "Por tema"
-    const createRes = await fetch('https://sheets.googleapis.com/v4/spreadsheets', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        properties: {
-          title: sheetTitle,
-        },
-        sheets: [
-          {
-            properties: {
-              sheetId: 0,
-              title: 'Imagens Extraídas',
-              gridProperties: {
-                frozenRowCount: 2,
-              },
-            },
-          },
-          {
-            properties: {
-              sheetId: 1,
-              title: 'Por tema',
-              gridProperties: {
-                frozenRowCount: 2,
-              },
-            },
-          },
-        ],
-      }),
-    });
+    let spreadsheetId = '';
+    let sheetIdTab1 = 0;
+    let sheetIdTab2 = 1;
+    let actualFolderId: string | null = typeof folderId === 'string' && folderId.trim() ? folderId.trim() : null;
+    let actualFolderName: string | null = actualFolderId && typeof folderName === 'string' ? folderName.trim() : null;
+    let warning: string | null = null;
 
-    if (!createRes.ok) {
-      const errText = await createRes.text();
-      console.error('Error creating spreadsheet:', errText);
-      res.status(createRes.status).json({ error: `Erro ao criar planilha no Google Sheets: ${errText}` });
-      return;
+    // 1. Se o usuário escolheu uma pasta no Drive, cria via Drive API
+    if (actualFolderId) {
+      const driveCreateRes = await fetch(
+        'https://www.googleapis.com/drive/v3/files?supportsAllDrives=true',
+        {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            name: sheetTitle,
+            mimeType: 'application/vnd.google-apps.spreadsheet',
+            parents: [actualFolderId],
+          }),
+        }
+      );
+
+      if (driveCreateRes.ok) {
+        const driveFile = await driveCreateRes.json();
+        spreadsheetId = driveFile.id;
+
+        // Obtém o sheetId da aba padrão criada pela Drive API e cria/renomeia as duas abas
+        const metaRes = await fetch(
+          `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=sheets.properties`,
+          {
+            headers: { 'Authorization': `Bearer ${token}` },
+          }
+        );
+        if (!metaRes.ok) {
+          const errText = await metaRes.text();
+          res.status(metaRes.status).json({ error: `Erro ao inspecionar planilha criada: ${errText}` });
+          return;
+        }
+        const metaData = await metaRes.json();
+        const existingFirstSheetId = metaData.sheets?.[0]?.properties?.sheetId ?? 0;
+        sheetIdTab1 = existingFirstSheetId;
+        sheetIdTab2 = existingFirstSheetId + 1001;
+
+        const setupTabsRes = await fetch(
+          `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`,
+          {
+            method: 'POST',
+            headers: {
+              'Authorization': `Bearer ${token}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              requests: [
+                {
+                  updateSheetProperties: {
+                    properties: {
+                      sheetId: sheetIdTab1,
+                      title: 'Imagens Extraídas',
+                      gridProperties: { frozenRowCount: 2 },
+                    },
+                    fields: 'title,gridProperties.frozenRowCount',
+                  },
+                },
+                {
+                  addSheet: {
+                    properties: {
+                      sheetId: sheetIdTab2,
+                      title: 'Por tema',
+                      gridProperties: { frozenRowCount: 2 },
+                    },
+                  },
+                },
+              ],
+            }),
+          }
+        );
+
+        if (!setupTabsRes.ok) {
+          const errText = await setupTabsRes.text();
+          res.status(setupTabsRes.status).json({ error: `Erro ao configurar abas da planilha: ${errText}` });
+          return;
+        }
+      } else if (driveCreateRes.status === 403 || driveCreateRes.status === 404) {
+        // Fallback: cria na raiz do Meu Drive com aviso claro
+        actualFolderId = null;
+        actualFolderName = null;
+        warning = 'Não foi possível salvar na pasta escolhida; a planilha foi criada no Meu Drive';
+      } else {
+        const errText = await driveCreateRes.text();
+        res.status(driveCreateRes.status).json({ error: `Erro ao criar planilha na pasta do Drive: ${errText}` });
+        return;
+      }
     }
 
-    const createData = await createRes.json();
-    const spreadsheetId = createData.spreadsheetId;
+    // Criação na raiz do Meu Drive (sem pasta selecionada ou após fallback 403/404)
+    if (!spreadsheetId) {
+      const createRes = await fetch('https://sheets.googleapis.com/v4/spreadsheets', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          properties: {
+            title: sheetTitle,
+          },
+          sheets: [
+            {
+              properties: {
+                sheetId: 0,
+                title: 'Imagens Extraídas',
+                gridProperties: { frozenRowCount: 2 },
+              },
+            },
+            {
+              properties: {
+                sheetId: 1,
+                title: 'Por tema',
+                gridProperties: { frozenRowCount: 2 },
+              },
+            },
+          ],
+        }),
+      });
+
+      if (!createRes.ok) {
+        const errText = await createRes.text();
+        console.error('Error creating spreadsheet:', errText);
+        res.status(createRes.status).json({ error: `Erro ao criar planilha no Google Sheets: ${errText}` });
+        return;
+      }
+
+      const createData = await createRes.json();
+      spreadsheetId = createData.spreadsheetId;
+      sheetIdTab1 = 0;
+      sheetIdTab2 = 1;
+    }
 
     const warningNotice = 'Imagens de terceiros — verificar direitos e citar a fonte antes de republicar.';
 
-    // 2. Aba 1: Nova ordem de colunas solicitada
+    // 2. Aba 1: "Imagens Extraídas" (15 colunas: Tipo = só IA, Formato separado após Dimensões)
     const headersTab1 = [
       '#',
       'Miniatura',
@@ -512,6 +671,7 @@ app.post('/api/export-sheets', async (req: Request, res: Response) => {
       'Temas/Palavras-chave',
       'Legenda',
       'Dimensões',
+      'Formato',
       'Nome do Arquivo',
       'URL da Imagem',
       'Página de origem',
@@ -520,6 +680,13 @@ app.post('/api/export-sheets', async (req: Request, res: Response) => {
       'Fonte/Crédito',
       'Data',
     ];
+
+    const getCleanLegend = (img: any) => {
+      const cap = sanitizeCaption(img.caption || '');
+      if (cap) return cap;
+      const alt = sanitizeCaption(img.alt || '');
+      return alt;
+    };
 
     const dataRowsTab1 = images.map((img: any, idx: number) => {
       const escapedUrl = (img.imageUrl || '').replace(/"/g, '""');
@@ -541,9 +708,11 @@ app.post('/api/export-sheets', async (req: Request, res: Response) => {
       ).join(', ');
 
       const dimsText = img.dimensions ? `${img.dimensions.width}×${img.dimensions.height}` : '';
-      const tipoText = img.aiType || img.fileType || '';
-      const legendaText = img.caption || img.alt || '';
+      const tipoText = img.aiType || ''; // Vazio se a IA não rodou
+      const formatoText = img.fileType || '';
+      const legendaText = getCleanLegend(img);
       const occurrencesCount = img.occurrences || (Array.isArray(img.pages) ? img.pages.length : 1);
+      const fonteCredito = img.sourceCredit || img.aiSource || '';
 
       return [
         idx + 1,
@@ -553,19 +722,20 @@ app.post('/api/export-sheets', async (req: Request, res: Response) => {
         mergedThemes,
         legendaText,
         dimsText,
+        formatoText,
         img.filename || '',
         img.imageUrl || '',
         img.pageUrl || '',
         img.pageTitle || '',
         occurrencesCount,
-        img.aiSource || '',
+        fonteCredito,
         img.foundAt ? new Date(img.foundAt).toLocaleString('pt-BR') : '',
       ];
     });
 
     const valuesTab1 = [[warningNotice], headersTab1, ...dataRowsTab1];
 
-    // 3. Aba 2: "Por tema" agrupada pelo título da página
+    // 3. Aba 2: "Por tema" (12 colunas: Tipo = só IA, Formato separado após Dimensões)
     const groupedMap = new Map<string, any[]>();
     for (const img of images) {
       const topic = (img.pageTitle || 'Sem Título').trim() || 'Sem Título';
@@ -587,6 +757,7 @@ app.post('/api/export-sheets', async (req: Request, res: Response) => {
       'Temas/Palavras-chave',
       'Legenda',
       'Dimensões',
+      'Formato',
       'URL da Imagem',
       'Página de origem',
       'Fonte/Crédito',
@@ -618,20 +789,20 @@ app.post('/api/export-sheets', async (req: Request, res: Response) => {
           groupImgs.length,
           formula,
           img.aiDescription || '',
-          img.aiType || img.fileType || '',
+          img.aiType || '',
           mergedThemes,
-          img.caption || img.alt || '',
+          getCleanLegend(img),
           img.dimensions ? `${img.dimensions.width}×${img.dimensions.height}` : '',
+          img.fileType || '',
           img.imageUrl || '',
           img.pageUrl || '',
-          img.aiSource || '',
+          img.sourceCredit || img.aiSource || '',
         ]);
       }
     }
 
     const valuesTab2 = [[warningNotice], headersTab2, ...dataRowsTab2];
 
-    // Escreve as duas abas via batchUpdate de valores
     const batchWriteRes = await fetch(
       `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`,
       {
@@ -665,23 +836,21 @@ app.post('/api/export-sheets', async (req: Request, res: Response) => {
 
     // 4. Formatação das duas abas
     const batchRequests: any[] = [
-      // Mescla linha 1 (aviso) nas duas abas
       {
         mergeCells: {
-          range: { sheetId: 0, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: 14 },
+          range: { sheetId: sheetIdTab1, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: 15 },
           mergeType: 'MERGE_ALL',
         },
       },
       {
         mergeCells: {
-          range: { sheetId: 1, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: 11 },
+          range: { sheetId: sheetIdTab2, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: 12 },
           mergeType: 'MERGE_ALL',
         },
       },
-      // Estilo linha 1 (aviso amarelo/âmbar) - Aba 1
       {
         repeatCell: {
-          range: { sheetId: 0, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: 14 },
+          range: { sheetId: sheetIdTab1, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: 15 },
           cell: {
             userEnteredFormat: {
               backgroundColor: { red: 0.99, green: 0.95, blue: 0.78 },
@@ -693,10 +862,9 @@ app.post('/api/export-sheets', async (req: Request, res: Response) => {
           fields: 'userEnteredFormat(backgroundColor,textFormat,horizontalAlignment,verticalAlignment)',
         },
       },
-      // Estilo linha 1 (aviso) - Aba 2
       {
         repeatCell: {
-          range: { sheetId: 1, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: 11 },
+          range: { sheetId: sheetIdTab2, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: 12 },
           cell: {
             userEnteredFormat: {
               backgroundColor: { red: 0.99, green: 0.95, blue: 0.78 },
@@ -708,10 +876,9 @@ app.post('/api/export-sheets', async (req: Request, res: Response) => {
           fields: 'userEnteredFormat(backgroundColor,textFormat,horizontalAlignment,verticalAlignment)',
         },
       },
-      // Cabeçalho linha 2 - Aba 1
       {
         repeatCell: {
-          range: { sheetId: 0, startRowIndex: 1, endRowIndex: 2, startColumnIndex: 0, endColumnIndex: 14 },
+          range: { sheetId: sheetIdTab1, startRowIndex: 1, endRowIndex: 2, startColumnIndex: 0, endColumnIndex: 15 },
           cell: {
             userEnteredFormat: {
               backgroundColor: { red: 0.28, green: 0.35, blue: 0.85 },
@@ -723,10 +890,9 @@ app.post('/api/export-sheets', async (req: Request, res: Response) => {
           fields: 'userEnteredFormat(backgroundColor,textFormat,horizontalAlignment,verticalAlignment)',
         },
       },
-      // Cabeçalho linha 2 - Aba 2
       {
         repeatCell: {
-          range: { sheetId: 1, startRowIndex: 1, endRowIndex: 2, startColumnIndex: 0, endColumnIndex: 11 },
+          range: { sheetId: sheetIdTab2, startRowIndex: 1, endRowIndex: 2, startColumnIndex: 0, endColumnIndex: 12 },
           cell: {
             userEnteredFormat: {
               backgroundColor: { red: 0.28, green: 0.35, blue: 0.85 },
@@ -738,50 +904,47 @@ app.post('/api/export-sheets', async (req: Request, res: Response) => {
           fields: 'userEnteredFormat(backgroundColor,textFormat,horizontalAlignment,verticalAlignment)',
         },
       },
-      // Largura coluna Miniatura (B na aba 1, C na aba 2)
       {
         updateDimensionProperties: {
-          range: { sheetId: 0, dimension: 'COLUMNS', startIndex: 1, endIndex: 2 },
+          range: { sheetId: sheetIdTab1, dimension: 'COLUMNS', startIndex: 1, endIndex: 2 },
           properties: { pixelSize: 90 },
           fields: 'pixelSize',
         },
       },
       {
         updateDimensionProperties: {
-          range: { sheetId: 1, dimension: 'COLUMNS', startIndex: 2, endIndex: 3 },
+          range: { sheetId: sheetIdTab2, dimension: 'COLUMNS', startIndex: 2, endIndex: 3 },
           properties: { pixelSize: 90 },
           fields: 'pixelSize',
         },
       },
-      // Altura das linhas de dados (64px) nas duas abas
       {
         updateDimensionProperties: {
-          range: { sheetId: 0, dimension: 'ROWS', startIndex: 2, endIndex: images.length + 2 },
+          range: { sheetId: sheetIdTab1, dimension: 'ROWS', startIndex: 2, endIndex: images.length + 2 },
           properties: { pixelSize: 64 },
           fields: 'pixelSize',
         },
       },
       {
         updateDimensionProperties: {
-          range: { sheetId: 1, dimension: 'ROWS', startIndex: 2, endIndex: dataRowsTab2.length + 2 },
+          range: { sheetId: sheetIdTab2, dimension: 'ROWS', startIndex: 2, endIndex: dataRowsTab2.length + 2 },
           properties: { pixelSize: 64 },
           fields: 'pixelSize',
         },
       },
-      // Auto-resize colunas de texto
       {
         autoResizeDimensions: {
-          dimensions: { sheetId: 0, dimension: 'COLUMNS', startIndex: 2, endIndex: 14 },
+          dimensions: { sheetId: sheetIdTab1, dimension: 'COLUMNS', startIndex: 2, endIndex: 15 },
         },
       },
       {
         autoResizeDimensions: {
-          dimensions: { sheetId: 1, dimension: 'COLUMNS', startIndex: 0, endIndex: 2 },
+          dimensions: { sheetId: sheetIdTab2, dimension: 'COLUMNS', startIndex: 0, endIndex: 2 },
         },
       },
       {
         autoResizeDimensions: {
-          dimensions: { sheetId: 1, dimension: 'COLUMNS', startIndex: 3, endIndex: 11 },
+          dimensions: { sheetId: sheetIdTab2, dimension: 'COLUMNS', startIndex: 3, endIndex: 12 },
         },
       },
     ];
@@ -796,6 +959,7 @@ app.post('/api/export-sheets', async (req: Request, res: Response) => {
     });
 
     const spreadsheetUrl = `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`;
+    const folderUrl = actualFolderId ? `https://drive.google.com/drive/folders/${actualFolderId}` : null;
 
     res.json({
       success: true,
@@ -803,6 +967,10 @@ app.post('/api/export-sheets', async (req: Request, res: Response) => {
       spreadsheetUrl,
       title: sheetTitle,
       totalExported: images.length,
+      folderId: actualFolderId,
+      folderName: actualFolderName,
+      folderUrl,
+      warning,
     });
   } catch (error: any) {
     console.error('Google Sheets export failed:', error);
@@ -813,7 +981,11 @@ app.post('/api/export-sheets', async (req: Request, res: Response) => {
 // SSE Route for Streaming Crawler Progress & Live Results
 app.get('/api/crawl/stream', async (req: Request, res: Response) => {
   const targetUrlStr = req.query.url as string;
-  const maxPages = Math.min(Math.max(parseInt((req.query.maxPages as string) || '20', 10) || 20, 1), 500);
+  const crawlId =
+    typeof req.query.crawlId === 'string' && req.query.crawlId.trim()
+      ? req.query.crawlId.trim()
+      : `crawl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const maxPages = Math.min(Math.max(parseInt((req.query.maxPages as string) || '20', 10) || 20, 1), 1000);
   const sameDomainOnly = req.query.sameDomainOnly !== 'false';
   const extractBackgrounds = req.query.extractBackgrounds !== 'false';
   const mode = (req.query.mode as string) === 'single' ? 'single' : 'site';
@@ -854,14 +1026,15 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
     return;
   }
 
-  const targetHost = startParsed.hostname;
+  const targetHost = startParsed.hostname.toLowerCase();
   const startOrigin = startParsed.origin;
 
-  // Reinicia allowlist da sessão com o domínio alvo
   clearAllowedDomains();
   addAllowedDomain(targetHost);
 
-  // Configure SSE Headers
+  const crawlControl = { stopRequested: false };
+  activeCrawls.set(crawlId, crawlControl);
+
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
@@ -871,6 +1044,7 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
   let isClosed = false;
   req.on('close', () => {
     isClosed = true;
+    activeCrawls.delete(crawlId);
   });
 
   const sendEvent = (event: string, data: any) => {
@@ -900,8 +1074,9 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
   const visitedUrls = new Set<string>();
   const visitedPageTitles: string[] = [];
   const queue: string[] = [startParsed.href];
+  const queuedUrlsSet = new Set<string>([startParsed.href]);
   const skippedRobotsLogged = new Set<string>();
-  const foundImagesMap = new Map<string, any>(); // key: normalizeImageKey(imageUrl)
+  const foundImagesMap = new Map<string, any>();
   const logs: string[] = [];
 
   const addLog = (msg: string) => {
@@ -911,14 +1086,15 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
     sendEvent('log', { message: logLine });
   };
 
+  const pageLimit = mode === 'single' ? 1 : maxPages;
+
   addLog(`Iniciando escaneamento de: ${startParsed.href}`);
   addLog(`Modo: ${mode === 'single' ? 'Página Única' : 'Varredura Completa do Site'}`);
-  addLog(`Limite de páginas: ${mode === 'single' ? 1 : maxPages} • Intervalo: ${requestDelayMs} ms`);
+  addLog(`Limite de páginas: ${pageLimit} • Intervalo: ${requestDelayMs} ms`);
   if (pathPrefix) {
     addLog(`Restrição de caminho ativa: ${pathPrefix} (página inicial sempre visitada)`);
   }
 
-  // Lê /robots.txt do domínio no início
   const { policy: robotsPolicy, found: robotsFound } = await fetchRobotsPolicy(startOrigin);
   addLog(
     robotsFound
@@ -926,10 +1102,9 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
       : `robots.txt não encontrado em ${startOrigin}; prosseguindo normalmente.`
   );
 
-  const pageLimit = mode === 'single' ? 1 : maxPages;
-
   sendEvent('init', {
     status: 'crawling',
+    crawlId,
     targetUrl: startParsed.href,
     maxPages: pageLimit,
   });
@@ -944,8 +1119,9 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
     tagType: string;
     nearestHeading: string;
     caption: string;
+    sourceCredit: string;
   }): boolean => {
-    const { imageUrl, pageUrl, rawPageTitle, alt, tagType, nearestHeading, caption } = params;
+    const { imageUrl, pageUrl, rawPageTitle, alt, tagType, nearestHeading, caption, sourceCredit } = params;
     addAllowedDomain(imageUrl);
 
     const key = normalizeImageKey(imageUrl);
@@ -958,10 +1134,10 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
         existing.pages.push({ url: pageUrl, title: cleanedTitle });
         existing.occurrences = existing.pages.length;
 
-        // Enriquece alt/caption se o primeiro registro não tinha
         if (!existing.alt && alt) existing.alt = alt;
         if (!existing.caption && caption) existing.caption = caption;
         if (!existing.nearestHeading && nearestHeading) existing.nearestHeading = nearestHeading;
+        if (!existing.sourceCredit && sourceCredit) existing.sourceCredit = sourceCredit;
 
         existing.keywords = extractImageKeywords(
           existing.imageUrl,
@@ -992,6 +1168,7 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
       alt,
       caption,
       nearestHeading,
+      sourceCredit,
       keywords: extractImageKeywords(
         imageUrl,
         alt,
@@ -1014,8 +1191,320 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
     return true;
   };
 
+  // Escopo isolado por página para liberar HTML e árvore Cheerio imediatamente após cada página
+  const fetchAndProcessPage = async (cleanUrl: string) => {
+    const parsedOrigin = new URL(cleanUrl).origin;
+    const response = await safeFetch(cleanUrl, {
+      headers: {
+        'User-Agent': HONEST_USER_AGENT,
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7',
+        'Referer': `${parsedOrigin}/`,
+      },
+      signal: AbortSignal.timeout(12000),
+      requireAllowlist: false,
+    });
+
+    if (!response.ok) {
+      addLog(`Aviso: Página retornou status HTTP ${response.status}: ${cleanUrl}`);
+      return;
+    }
+
+    const contentType = response.headers.get('content-type') || '';
+    if (!contentType.includes('text/html') && !contentType.includes('application/xhtml')) {
+      addLog(`Página ignorada (não é HTML): ${contentType}`);
+      return;
+    }
+
+    const html = await response.text();
+    const $ = cheerio.load(html);
+    const rawPageTitle = $('title').text().replace(/\s+/g, ' ').trim() || 'Sem Título';
+    visitedPageTitles.push(rawPageTitle);
+
+    let newImagesFromPage = 0;
+
+    // 1. <img> tags
+    $('img').each((_, el) => {
+      const src =
+        $(el).attr('src') ||
+        $(el).attr('data-src') ||
+        $(el).attr('data-original') ||
+        $(el).attr('data-lazy-src') ||
+        $(el).attr('data-image');
+      const alt = ($(el).attr('alt') || $(el).attr('title') || $(el).attr('aria-label') || '').trim();
+      const nearestHeading = extractNearestHeading($, el);
+      const { caption, sourceCredit } = extractCaptionAndCredit($, el);
+
+      if (src) {
+        const absoluteImgUrl = resolveUrl(src, cleanUrl);
+        if (absoluteImgUrl) {
+          if (
+            registerImage({
+              imageUrl: absoluteImgUrl,
+              pageUrl: cleanUrl,
+              rawPageTitle,
+              alt,
+              tagType: 'img',
+              nearestHeading,
+              caption,
+              sourceCredit,
+            })
+          ) {
+            newImagesFromPage++;
+          }
+        }
+      }
+
+      const srcset = $(el).attr('srcset');
+      if (srcset) {
+        const srcsetUrls = srcset.split(',').map((item) => item.trim().split(' ')[0]);
+        for (const sUrl of srcsetUrls) {
+          const absoluteImgUrl = resolveUrl(sUrl, cleanUrl);
+          if (absoluteImgUrl) {
+            const altText = alt ? `${alt} (srcset)` : 'Imagem (srcset)';
+            if (
+              registerImage({
+                imageUrl: absoluteImgUrl,
+                pageUrl: cleanUrl,
+                rawPageTitle,
+                alt: altText,
+                tagType: 'srcset',
+                nearestHeading,
+                caption,
+                sourceCredit,
+              })
+            ) {
+              newImagesFromPage++;
+            }
+          }
+        }
+      }
+    });
+
+    // 2. <source> tags inside <picture>
+    $('source').each((_, el) => {
+      const srcset = $(el).attr('srcset') || $(el).attr('src');
+      if (srcset) {
+        const nearestHeading = extractNearestHeading($, el);
+        const { caption, sourceCredit } = extractCaptionAndCredit($, el);
+        const srcsetUrls = srcset.split(',').map((item) => item.trim().split(' ')[0]);
+        for (const sUrl of srcsetUrls) {
+          const absoluteImgUrl = resolveUrl(sUrl, cleanUrl);
+          if (absoluteImgUrl) {
+            if (
+              registerImage({
+                imageUrl: absoluteImgUrl,
+                pageUrl: cleanUrl,
+                rawPageTitle,
+                alt: 'Fonte da Imagem (<picture>)',
+                tagType: 'source',
+                nearestHeading,
+                caption,
+                sourceCredit,
+              })
+            ) {
+              newImagesFromPage++;
+            }
+          }
+        }
+      }
+    });
+
+    // 3. CSS background-image inline
+    if (extractBackgrounds) {
+      $('[style*="background"]').each((_, el) => {
+        const styleAttr = $(el).attr('style') || '';
+        const bgMatches = styleAttr.match(/url\(['"]?([^'"]+)['"]?\)/g);
+        if (bgMatches) {
+          const nearestHeading = extractNearestHeading($, el);
+          const { caption, sourceCredit } = extractCaptionAndCredit($, el);
+          for (const match of bgMatches) {
+            const rawUrl = match.replace(/url\(['"]?/, '').replace(/['"]?\)/, '');
+            const absoluteImgUrl = resolveUrl(rawUrl, cleanUrl);
+            if (absoluteImgUrl && !absoluteImgUrl.startsWith('data:font')) {
+              if (
+                registerImage({
+                  imageUrl: absoluteImgUrl,
+                  pageUrl: cleanUrl,
+                  rawPageTitle,
+                  alt: 'Imagem de Fundo CSS (background-image)',
+                  tagType: 'background',
+                  nearestHeading,
+                  caption,
+                  sourceCredit,
+                })
+              ) {
+                newImagesFromPage++;
+              }
+            }
+          }
+        }
+      });
+    }
+
+    // 4. Favicons & Meta images
+    $('link[rel*="icon"], link[rel*="apple-touch-icon"]').each((_, el) => {
+      const href = $(el).attr('href');
+      if (href) {
+        const absoluteImgUrl = resolveUrl(href, cleanUrl);
+        if (absoluteImgUrl) {
+          if (
+            registerImage({
+              imageUrl: absoluteImgUrl,
+              pageUrl: cleanUrl,
+              rawPageTitle,
+              alt: 'Ícone do Site (Favicon / Icon)',
+              tagType: 'link',
+              nearestHeading: '',
+              caption: '',
+              sourceCredit: '',
+            })
+          ) {
+            newImagesFromPage++;
+          }
+        }
+      }
+    });
+
+    $('meta[property="og:image"], meta[name="og:image"], meta[name="twitter:image"], meta[property="twitter:image"]').each((_, el) => {
+      const content = $(el).attr('content');
+      if (content) {
+        const absoluteImgUrl = resolveUrl(content, cleanUrl);
+        if (absoluteImgUrl) {
+          if (
+            registerImage({
+              imageUrl: absoluteImgUrl,
+              pageUrl: cleanUrl,
+              rawPageTitle,
+              alt: 'Meta Tag Imagem (og:image / twitter:image)',
+              tagType: 'meta',
+              nearestHeading: '',
+              caption: '',
+              sourceCredit: '',
+            })
+          ) {
+            newImagesFromPage++;
+          }
+        }
+      }
+    });
+
+    // 5. Links <a> apontando diretamente para imagens
+    $('a[href]').each((_, el) => {
+      const href = $(el).attr('href');
+      if (href) {
+        const absoluteImgUrl = resolveUrl(href, cleanUrl);
+        if (absoluteImgUrl) {
+          const isImageExtension = /\.(png|jpg|jpeg|gif|webp|svg|avif|bmp|ico)(\?.*)?$/i.test(absoluteImgUrl);
+          const isImagePath =
+            absoluteImgUrl.includes('/images/') ||
+            absoluteImgUrl.includes('/img/') ||
+            absoluteImgUrl.includes('/media/');
+
+          if (isImageExtension || isImagePath) {
+            const linkText = $(el).text().replace(/\s+/g, ' ').trim() || $(el).attr('title') || '';
+            const nearestHeading = extractNearestHeading($, el);
+            const { caption, sourceCredit } = extractCaptionAndCredit($, el);
+            if (
+              registerImage({
+                imageUrl: absoluteImgUrl,
+                pageUrl: cleanUrl,
+                rawPageTitle,
+                alt: linkText ? `Link: ${linkText}` : 'Imagem (Link <a>)',
+                tagType: 'a',
+                nearestHeading,
+                caption,
+                sourceCredit,
+              })
+            ) {
+              newImagesFromPage++;
+            }
+          }
+        }
+      }
+    });
+
+    // 6. Elementos com data-* apontando para imagens
+    $('[data-src], [data-original], [data-lazy], [data-bg], [data-image], [data-high-res]').each((_, el) => {
+      const attribs = (el as any).attribs || {};
+      const nearestHeading = extractNearestHeading($, el);
+      const { caption, sourceCredit } = extractCaptionAndCredit($, el);
+      for (const [attrName, attrVal] of Object.entries(attribs)) {
+        if (attrName.startsWith('data-') && typeof attrVal === 'string' && attrVal) {
+          const absoluteImgUrl = resolveUrl(attrVal, cleanUrl);
+          if (absoluteImgUrl) {
+            const isImg =
+              /\.(png|jpg|jpeg|gif|webp|svg|avif|bmp|ico)(\?.*)?$/i.test(absoluteImgUrl) ||
+              absoluteImgUrl.includes('/images/');
+            if (isImg) {
+              if (
+                registerImage({
+                  imageUrl: absoluteImgUrl,
+                  pageUrl: cleanUrl,
+                  rawPageTitle,
+                  alt: `Atributo ${attrName}`,
+                  tagType: attrName,
+                  nearestHeading,
+                  caption,
+                  sourceCredit,
+                })
+              ) {
+                newImagesFromPage++;
+              }
+            }
+          }
+        }
+      }
+    });
+
+    addLog(`Página concluída: +${newImagesFromPage} imagens únicas descobertas.`);
+
+    // Descoberta de links internos com Set para checar duplicatas
+    if (mode === 'site' && pagesCrawled < pageLimit && !crawlControl.stopRequested) {
+      $('a[href]').each((_, el) => {
+        const href = $(el).attr('href');
+        if (!href) return;
+        const absoluteLink = resolveUrl(href, cleanUrl);
+        if (!absoluteLink) return;
+
+        try {
+          const linkParsed = new URL(absoluteLink);
+          const linkHost = linkParsed.hostname.toLowerCase();
+          const isSameDomain = linkHost === targetHost || linkHost.endsWith('.' + targetHost);
+
+          const pathnameLower = linkParsed.pathname.toLowerCase();
+          const isStaticAsset = /\.(png|jpg|jpeg|gif|webp|svg|pdf|zip|rar|mp4|mp3|doc|docx|xls|xlsx|css|js|json|xml)$/.test(
+            pathnameLower
+          );
+
+          const matchesPathPrefix = !pathPrefix || linkParsed.pathname.startsWith(pathPrefix);
+
+          if ((!sameDomainOnly || isSameDomain) && !isStaticAsset && matchesPathPrefix) {
+            linkParsed.hash = '';
+            const cleanLink = linkParsed.href;
+
+            if (!robotsPolicy.isAllowed(cleanLink)) {
+              if (!skippedRobotsLogged.has(cleanLink)) {
+                skippedRobotsLogged.add(cleanLink);
+                addLog(`Ignorada por robots.txt (Disallow): ${cleanLink}`);
+              }
+              return;
+            }
+
+            if (!visitedUrls.has(cleanLink) && !queuedUrlsSet.has(cleanLink)) {
+              queuedUrlsSet.add(cleanLink);
+              queue.push(cleanLink);
+            }
+          }
+        } catch {
+          // ignora link inválido
+        }
+      });
+    }
+  };
+
   while (queue.length > 0 && pagesCrawled < pageLimit) {
-    if (isClosed) break;
+    if (isClosed || crawlControl.stopRequested) break;
     const currentUrl = queue.shift()!;
 
     let cleanUrl = currentUrl;
@@ -1029,7 +1518,6 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
 
     if (visitedUrls.has(cleanUrl)) continue;
 
-    // Valida SSRF antes de acessar cada página
     try {
       await validateSafeExternalUrl(cleanUrl, { requireAllowlist: false });
     } catch (ssrfErr: any) {
@@ -1037,7 +1525,6 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
       continue;
     }
 
-    // Respeita robots.txt (a página inicial ou páginas descobertas)
     if (!robotsPolicy.isAllowed(cleanUrl)) {
       if (!skippedRobotsLogged.has(cleanUrl)) {
         skippedRobotsLogged.add(cleanUrl);
@@ -1046,10 +1533,9 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
       continue;
     }
 
-    // Intervalo educado entre requisições de página
     if (pagesCrawled > 0) {
       await sleep(requestDelayMs);
-      if (isClosed) break;
+      if (isClosed || crawlControl.stopRequested) break;
     }
 
     visitedUrls.add(cleanUrl);
@@ -1061,319 +1547,33 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
     sendEvent('page_start', {
       currentPageUrl: cleanUrl,
       pagesCrawled,
+      pageLimit,
       totalPagesQueued: queue.length + visitedUrls.size,
     });
 
     try {
-      const parsedOrigin = new URL(cleanUrl).origin;
-      const response = await safeFetch(cleanUrl, {
-        headers: {
-          'User-Agent': HONEST_USER_AGENT,
-          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7',
-          'Referer': `${parsedOrigin}/`,
-        },
-        signal: AbortSignal.timeout(12000),
-        requireAllowlist: false,
-      });
-
-      if (!response.ok) {
-        addLog(`Aviso: Página retornou status HTTP ${response.status}: ${cleanUrl}`);
-        continue;
-      }
-
-      const contentType = response.headers.get('content-type') || '';
-      if (!contentType.includes('text/html') && !contentType.includes('application/xhtml')) {
-        addLog(`Página ignorada (não é HTML): ${contentType}`);
-        continue;
-      }
-
-      const html = await response.text();
-      const $ = cheerio.load(html);
-      const rawPageTitle = $('title').text().replace(/\s+/g, ' ').trim() || 'Sem Título';
-      visitedPageTitles.push(rawPageTitle);
-
-      let newImagesFromPage = 0;
-
-      // 1. <img> tags
-      $('img').each((_, el) => {
-        const src =
-          $(el).attr('src') ||
-          $(el).attr('data-src') ||
-          $(el).attr('data-original') ||
-          $(el).attr('data-lazy-src') ||
-          $(el).attr('data-image');
-        const alt = ($(el).attr('alt') || $(el).attr('title') || $(el).attr('aria-label') || '').trim();
-        const nearestHeading = extractNearestHeading($, el);
-        const caption = extractCaptionText($, el);
-
-        if (src) {
-          const absoluteImgUrl = resolveUrl(src, cleanUrl);
-          if (absoluteImgUrl) {
-            if (
-              registerImage({
-                imageUrl: absoluteImgUrl,
-                pageUrl: cleanUrl,
-                rawPageTitle,
-                alt,
-                tagType: 'img',
-                nearestHeading,
-                caption,
-              })
-            ) {
-              newImagesFromPage++;
-            }
-          }
-        }
-
-        const srcset = $(el).attr('srcset');
-        if (srcset) {
-          const srcsetUrls = srcset.split(',').map((item) => item.trim().split(' ')[0]);
-          for (const sUrl of srcsetUrls) {
-            const absoluteImgUrl = resolveUrl(sUrl, cleanUrl);
-            if (absoluteImgUrl) {
-              const altText = alt ? `${alt} (srcset)` : 'Imagem (srcset)';
-              if (
-                registerImage({
-                  imageUrl: absoluteImgUrl,
-                  pageUrl: cleanUrl,
-                  rawPageTitle,
-                  alt: altText,
-                  tagType: 'srcset',
-                  nearestHeading,
-                  caption,
-                })
-              ) {
-                newImagesFromPage++;
-              }
-            }
-          }
-        }
-      });
-
-      // 2. <source> tags inside <picture>
-      $('source').each((_, el) => {
-        const srcset = $(el).attr('srcset') || $(el).attr('src');
-        if (srcset) {
-          const nearestHeading = extractNearestHeading($, el);
-          const caption = extractCaptionText($, el);
-          const srcsetUrls = srcset.split(',').map((item) => item.trim().split(' ')[0]);
-          for (const sUrl of srcsetUrls) {
-            const absoluteImgUrl = resolveUrl(sUrl, cleanUrl);
-            if (absoluteImgUrl) {
-              if (
-                registerImage({
-                  imageUrl: absoluteImgUrl,
-                  pageUrl: cleanUrl,
-                  rawPageTitle,
-                  alt: 'Fonte da Imagem (<picture>)',
-                  tagType: 'source',
-                  nearestHeading,
-                  caption,
-                })
-              ) {
-                newImagesFromPage++;
-              }
-            }
-          }
-        }
-      });
-
-      // 3. CSS background-image inline
-      if (extractBackgrounds) {
-        $('[style*="background"]').each((_, el) => {
-          const styleAttr = $(el).attr('style') || '';
-          const bgMatches = styleAttr.match(/url\(['"]?([^'"]+)['"]?\)/g);
-          if (bgMatches) {
-            const nearestHeading = extractNearestHeading($, el);
-            const caption = extractCaptionText($, el);
-            for (const match of bgMatches) {
-              const rawUrl = match.replace(/url\(['"]?/, '').replace(/['"]?\)/, '');
-              const absoluteImgUrl = resolveUrl(rawUrl, cleanUrl);
-              if (absoluteImgUrl && !absoluteImgUrl.startsWith('data:font')) {
-                if (
-                  registerImage({
-                    imageUrl: absoluteImgUrl,
-                    pageUrl: cleanUrl,
-                    rawPageTitle,
-                    alt: 'Imagem de Fundo CSS (background-image)',
-                    tagType: 'background',
-                    nearestHeading,
-                    caption,
-                  })
-                ) {
-                  newImagesFromPage++;
-                }
-              }
-            }
-          }
-        });
-      }
-
-      // 4. Favicons & Meta images (og:image, twitter:image) - marcadas como lixo
-      $('link[rel*="icon"], link[rel*="apple-touch-icon"]').each((_, el) => {
-        const href = $(el).attr('href');
-        if (href) {
-          const absoluteImgUrl = resolveUrl(href, cleanUrl);
-          if (absoluteImgUrl) {
-            if (
-              registerImage({
-                imageUrl: absoluteImgUrl,
-                pageUrl: cleanUrl,
-                rawPageTitle,
-                alt: 'Ícone do Site (Favicon / Icon)',
-                tagType: 'link',
-                nearestHeading: '',
-                caption: '',
-              })
-            ) {
-              newImagesFromPage++;
-            }
-          }
-        }
-      });
-
-      $('meta[property="og:image"], meta[name="og:image"], meta[name="twitter:image"], meta[property="twitter:image"]').each((_, el) => {
-        const content = $(el).attr('content');
-        if (content) {
-          const absoluteImgUrl = resolveUrl(content, cleanUrl);
-          if (absoluteImgUrl) {
-            if (
-              registerImage({
-                imageUrl: absoluteImgUrl,
-                pageUrl: cleanUrl,
-                rawPageTitle,
-                alt: 'Meta Tag Imagem (og:image / twitter:image)',
-                tagType: 'meta',
-                nearestHeading: '',
-                caption: '',
-              })
-            ) {
-              newImagesFromPage++;
-            }
-          }
-        }
-      });
-
-      // 5. Links <a> apontando diretamente para imagens
-      $('a[href]').each((_, el) => {
-        const href = $(el).attr('href');
-        if (href) {
-          const absoluteImgUrl = resolveUrl(href, cleanUrl);
-          if (absoluteImgUrl) {
-            const isImageExtension = /\.(png|jpg|jpeg|gif|webp|svg|avif|bmp|ico)(\?.*)?$/i.test(absoluteImgUrl);
-            const isImagePath =
-              absoluteImgUrl.includes('/images/') ||
-              absoluteImgUrl.includes('/img/') ||
-              absoluteImgUrl.includes('/media/');
-
-            if (isImageExtension || isImagePath) {
-              const linkText = $(el).text().replace(/\s+/g, ' ').trim() || $(el).attr('title') || '';
-              const nearestHeading = extractNearestHeading($, el);
-              const caption = extractCaptionText($, el);
-              if (
-                registerImage({
-                  imageUrl: absoluteImgUrl,
-                  pageUrl: cleanUrl,
-                  rawPageTitle,
-                  alt: linkText ? `Link: ${linkText}` : 'Imagem (Link <a>)',
-                  tagType: 'a',
-                  nearestHeading,
-                  caption,
-                })
-              ) {
-                newImagesFromPage++;
-              }
-            }
-          }
-        }
-      });
-
-      // 6. Elementos com data-* apontando para imagens
-      $('[data-src], [data-original], [data-lazy], [data-bg], [data-image], [data-high-res]').each((_, el) => {
-        const attribs = (el as any).attribs || {};
-        const nearestHeading = extractNearestHeading($, el);
-        const caption = extractCaptionText($, el);
-        for (const [attrName, attrVal] of Object.entries(attribs)) {
-          if (attrName.startsWith('data-') && typeof attrVal === 'string' && attrVal) {
-            const absoluteImgUrl = resolveUrl(attrVal, cleanUrl);
-            if (absoluteImgUrl) {
-              const isImg =
-                /\.(png|jpg|jpeg|gif|webp|svg|avif|bmp|ico)(\?.*)?$/i.test(absoluteImgUrl) ||
-                absoluteImgUrl.includes('/images/');
-              if (isImg) {
-                if (
-                  registerImage({
-                    imageUrl: absoluteImgUrl,
-                    pageUrl: cleanUrl,
-                    rawPageTitle,
-                    alt: `Atributo ${attrName}`,
-                    tagType: attrName,
-                    nearestHeading,
-                    caption,
-                  })
-                ) {
-                  newImagesFromPage++;
-                }
-              }
-            }
-          }
-        }
-      });
-
-      addLog(`Página concluída: +${newImagesFromPage} imagens únicas descobertas.`);
-
-      // Descoberta de links internos para fila
-      if (mode === 'site' && pagesCrawled < pageLimit) {
-        $('a[href]').each((_, el) => {
-          const href = $(el).attr('href');
-          if (!href) return;
-          const absoluteLink = resolveUrl(href, cleanUrl);
-          if (!absoluteLink) return;
-
-          try {
-            const linkParsed = new URL(absoluteLink);
-            const isSameDomain =
-              linkParsed.hostname === targetHost || linkParsed.hostname.endsWith('.' + targetHost);
-
-            const pathnameLower = linkParsed.pathname.toLowerCase();
-            const isStaticAsset = /\.(png|jpg|jpeg|gif|webp|svg|pdf|zip|rar|mp4|mp3|doc|docx|xls|xlsx|css|js|json|xml)$/.test(
-              pathnameLower
-            );
-
-            // Restringir ao caminho (se configurado)
-            const matchesPathPrefix = !pathPrefix || linkParsed.pathname.startsWith(pathPrefix);
-
-            if ((!sameDomainOnly || isSameDomain) && !isStaticAsset && matchesPathPrefix) {
-              linkParsed.hash = '';
-              const cleanLink = linkParsed.href;
-
-              if (!robotsPolicy.isAllowed(cleanLink)) {
-                if (!skippedRobotsLogged.has(cleanLink)) {
-                  skippedRobotsLogged.add(cleanLink);
-                  addLog(`Ignorada por robots.txt (Disallow): ${cleanLink}`);
-                }
-                return;
-              }
-
-              if (!visitedUrls.has(cleanLink) && !queue.includes(cleanLink)) {
-                queue.push(cleanLink);
-              }
-            }
-          } catch {
-            // ignora link inválido
-          }
-        });
-      }
+      await fetchAndProcessPage(cleanUrl);
     } catch (pageError: any) {
       addLog(`Erro ao acessar ${cleanUrl}: ${pageError.message || 'Falha de requisição'}`);
     }
+
+    // Evento page_done a cada página para atualizar barra de progresso em tempo real
+    sendEvent('page_done', {
+      currentPageUrl: cleanUrl,
+      pagesCrawled,
+      pageLimit,
+      totalPagesQueued: queue.length + visitedUrls.size,
+      uniqueImagesCount: foundImagesMap.size,
+    });
   }
 
-  // Pós-processamento final
+  if (crawlControl.stopRequested) {
+    addLog(`Varredura interrompida pelo usuário em ${pagesCrawled} página(s). Executando pós-processamento...`);
+  }
+
+  // Pós-processamento final (executa também ao clicar em "Parar e finalizar")
   const allImages = Array.from(foundImagesMap.values());
 
-  // 1. Limpeza de sufixos repetidos nos títulos e atualização das palavras-chave
   const commonSuffix = detectCommonTitleSuffix(visitedPageTitles);
   if (commonSuffix) {
     addLog(`Sufixo repetido removido dos títulos: "${commonSuffix.trim()}"`);
@@ -1400,7 +1600,6 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
     );
   }
 
-  // 2. Dimensões reais (busca apenas os primeiros bytes com concorrência máxima de 6)
   if (!isClosed && allImages.length > 0) {
     addLog(`Verificando dimensões reais de ${allImages.length} imagens únicas (6 conexões simultâneas)...`);
     await populateDimensionsBatch(allImages, 6);
@@ -1408,9 +1607,20 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
     addLog(`Dimensões identificadas para ${detectedDims}/${allImages.length} imagens.`);
   }
 
-  // 3. Filtro automático de "moldura do site" e imagens pequenas (< minDimensionPx)
   let boilerplateCount = 0;
   for (const img of allImages) {
+    // Regra de páginas institucionais/comerciais ("Anuncie", "Contato", "Pedidos", "Dúvidas", "Fale conosco")
+    if (!img.isBoilerplate) {
+      const pagesList = Array.isArray(img.pages) && img.pages.length > 0
+        ? img.pages
+        : [{ url: img.pageUrl, title: img.pageTitle }];
+      if (pagesList.every((p: { title: string }) => isNonContentPageTitle(p.title))) {
+        img.isBoilerplate = true;
+        img.boilerplateReason = `Página institucional/comercial (${img.pageTitle})`;
+      }
+    }
+
+    // Regra de frequência (> X% das páginas quando >= 5 páginas visitadas)
     if (!img.isBoilerplate && pagesCrawled >= 5) {
       const pct = (img.pages.length / pagesCrawled) * 100;
       if (pct > boilerplateThresholdPercent) {
@@ -1419,10 +1629,32 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
       }
     }
 
+    // Regra de dimensões mínimas (< minDimensionPx)
     if (!img.isBoilerplate && img.dimensions) {
       if (img.dimensions.width < minDimensionPx || img.dimensions.height < minDimensionPx) {
         img.isBoilerplate = true;
         img.boilerplateReason = `Menor que ${minDimensionPx}×${minDimensionPx} px (${img.dimensions.width}×${img.dimensions.height})`;
+      }
+    }
+
+    // Regra: Imagem SEM dimensões obtidas E (fora do pathPrefix da varredura OU de domínio diferente do alvo)
+    if (!img.isBoilerplate && !img.dimensions) {
+      let imgHost = '';
+      let imgPath = '';
+      try {
+        const u = new URL(img.imageUrl);
+        imgHost = u.hostname.toLowerCase();
+        imgPath = u.pathname;
+      } catch {
+        // data URI ou URL malformada
+      }
+      if (imgHost) {
+        const isDifferentDomain = imgHost !== targetHost && !imgHost.endsWith('.' + targetHost);
+        const isOutsidePathPrefix = Boolean(pathPrefix) && !imgPath.startsWith(pathPrefix);
+        if (isDifferentDomain || isOutsidePathPrefix) {
+          img.isBoilerplate = true;
+          img.boilerplateReason = 'Sem dimensões e fora da área de conteúdo';
+        }
       }
     }
 
@@ -1437,14 +1669,16 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
   );
 
   clearInterval(heartbeat);
+  activeCrawls.delete(crawlId);
 
   sendEvent('images_finalized', { images: allImages });
   sendEvent('complete', {
-    status: 'completed',
+    status: crawlControl.stopRequested ? 'stopped' : 'completed',
     pagesCrawled,
     totalImagesFound: allImages.length,
     contentCount,
     boilerplateCount,
+    stoppedEarly: crawlControl.stopRequested,
     logs,
   });
 

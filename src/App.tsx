@@ -68,8 +68,9 @@ export default function App() {
   const [googleUser, setGoogleUser] = useState<User | null>(null);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
 
-  // SSE EventSource ref
+  // SSE EventSource ref & Crawl ID ref
   const eventSourceRef = useRef<EventSource | null>(null);
+  const activeCrawlIdRef = useRef<string | null>(null);
 
   // Initialize Firebase Auth listener & cleanup SSE on unmount
   useEffect(() => {
@@ -155,17 +156,56 @@ export default function App() {
     }));
   };
 
-  // Stop Crawl
-  const handleStopCrawl = () => {
-    if (eventSourceRef.current) {
-      eventSourceRef.current.close();
-      eventSourceRef.current = null;
+  // Stop Crawl ("Parar e finalizar" -> executa pós-processamento no servidor antes de encerrar)
+  const handleStopCrawl = async () => {
+    const crawlId = activeCrawlIdRef.current;
+    if (!crawlId) {
+      if (eventSourceRef.current) {
+        eventSourceRef.current.close();
+        eventSourceRef.current = null;
+      }
+      setProgress((prev) => ({
+        ...prev,
+        status: 'stopped',
+        interruptedAtPages: prev.pagesCrawled,
+      }));
+      return;
     }
+
     setProgress((prev) => ({
       ...prev,
-      status: 'stopped',
-      logs: [...prev.logs, `[${new Date().toLocaleTimeString('pt-BR')}] Escaneamento interrompido pelo usuário.`],
+      status: 'stopping',
+      logs: [
+        ...prev.logs,
+        `[${new Date().toLocaleTimeString('pt-BR')}] Solicitando parada e pós-processamento...`,
+      ],
     }));
+
+    try {
+      const res = await fetch('/api/crawl/stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ crawlId }),
+      });
+      if (!res.ok) {
+        throw new Error('Falha ao sinalizar parada');
+      }
+    } catch {
+      if (eventSourceRef.current) {
+        eventSourceRef.current.close();
+        eventSourceRef.current = null;
+      }
+      activeCrawlIdRef.current = null;
+      setProgress((prev) => ({
+        ...prev,
+        status: 'stopped',
+        interruptedAtPages: prev.pagesCrawled,
+        logs: [
+          ...prev.logs,
+          `[${new Date().toLocaleTimeString('pt-BR')}] Varredura interrompida em ${prev.pagesCrawled} página(s).`,
+        ],
+      }));
+    }
   };
 
   // Start Crawl
@@ -174,12 +214,16 @@ export default function App() {
       eventSourceRef.current.close();
     }
 
+    const crawlId = `crawl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    activeCrawlIdRef.current = crawlId;
+
     setImages([]);
     setSelectedIds(new Set());
     setDescribeMessage(null);
     setProgress({
       status: 'crawling',
       pagesCrawled: 0,
+      pageLimit: options.mode === 'single' ? 1 : options.maxPages,
       totalPagesQueued: 1,
       currentPageUrl: options.targetUrl,
       totalImagesFound: 0,
@@ -188,6 +232,7 @@ export default function App() {
     });
 
     const params = new URLSearchParams({
+      crawlId,
       url: options.targetUrl,
       maxPages: options.maxPages.toString(),
       sameDomainOnly: options.sameDomainOnly.toString(),
@@ -202,10 +247,12 @@ export default function App() {
     const sse = new EventSource(`/api/crawl/stream?${params.toString()}`);
     eventSourceRef.current = sse;
 
-    sse.addEventListener('init', () => {
+    sse.addEventListener('init', (e) => {
+      const data = JSON.parse(e.data);
       setProgress((prev) => ({
         ...prev,
         status: 'crawling',
+        pageLimit: data.maxPages || prev.pageLimit,
       }));
     });
 
@@ -223,7 +270,19 @@ export default function App() {
         ...prev,
         currentPageUrl: data.currentPageUrl,
         pagesCrawled: data.pagesCrawled,
+        pageLimit: data.pageLimit || prev.pageLimit,
         totalPagesQueued: data.totalPagesQueued,
+      }));
+    });
+
+    sse.addEventListener('page_done', (e) => {
+      const data = JSON.parse(e.data);
+      setProgress((prev) => ({
+        ...prev,
+        pagesCrawled: data.pagesCrawled,
+        pageLimit: data.pageLimit || prev.pageLimit,
+        totalPagesQueued: data.totalPagesQueued,
+        uniqueImagesCount: data.uniqueImagesCount ?? prev.uniqueImagesCount,
       }));
     });
 
@@ -261,33 +320,35 @@ export default function App() {
       const data = JSON.parse(e.data);
       setProgress((prev) => ({
         ...prev,
-        status: 'completed',
+        status: data.stoppedEarly ? 'stopped' : 'completed',
         pagesCrawled: data.pagesCrawled,
+        interruptedAtPages: data.stoppedEarly ? data.pagesCrawled : undefined,
       }));
       sse.close();
       eventSourceRef.current = null;
+      activeCrawlIdRef.current = null;
     });
 
     sse.onerror = () => {
       if (sse.readyState === EventSource.CLOSED) {
         return;
       }
+      // Preserva tudo que já chegou se a conexão SSE cair no meio
       setProgress((prev) => {
-        if (prev.status === 'completed') return prev;
-        const newStatus = prev.uniqueImagesCount > 0 ? 'completed' : 'error';
+        if (prev.status === 'completed' || prev.status === 'stopped') return prev;
         return {
           ...prev,
-          status: newStatus,
+          status: 'stopped',
+          interruptedAtPages: prev.pagesCrawled,
           logs: [
             ...prev.logs,
-            `[${new Date().toLocaleTimeString('pt-BR')}] ${
-              newStatus === 'completed' ? 'Varredura finalizada.' : 'Conexão encerrada.'
-            }`,
+            `[${new Date().toLocaleTimeString('pt-BR')}] Varredura interrompida em ${prev.pagesCrawled} página(s). Resultados parciais mantidos.`,
           ],
         };
       });
       sse.close();
       eventSourceRef.current = null;
+      activeCrawlIdRef.current = null;
     };
   };
 
@@ -332,12 +393,13 @@ export default function App() {
         prev.map((img) => {
           const ai = resultMap.get(img.imageUrl);
           if (!ai) return img;
+          const existingCredit = img.sourceCredit || img.aiSource;
           return {
             ...img,
             aiDescription: ai.descricao,
             aiType: ai.tipo,
             aiThemes: ai.temas,
-            aiSource: ai.fonte_visivel ?? null,
+            aiSource: existingCredit ? img.aiSource : (ai.fonte_visivel ?? null),
           };
         })
       );
@@ -345,17 +407,17 @@ export default function App() {
       // Update open detail modal if needed
       if (selectedImage && resultMap.has(selectedImage.imageUrl)) {
         const ai = resultMap.get(selectedImage.imageUrl);
-        setSelectedImage((prev) =>
-          prev
-            ? {
-                ...prev,
-                aiDescription: ai.descricao,
-                aiType: ai.tipo,
-                aiThemes: ai.temas,
-                aiSource: ai.fonte_visivel ?? null,
-              }
-            : null
-        );
+        setSelectedImage((prev) => {
+          if (!prev) return null;
+          const existingCredit = prev.sourceCredit || prev.aiSource;
+          return {
+            ...prev,
+            aiDescription: ai.descricao,
+            aiType: ai.tipo,
+            aiThemes: ai.temas,
+            aiSource: existingCredit ? prev.aiSource : (ai.fonte_visivel ?? null),
+          };
+        });
       }
 
       const errorsCount = (data.results || []).filter((r: any) => r.error).length;

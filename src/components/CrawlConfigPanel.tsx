@@ -20,6 +20,17 @@ interface CrawlConfigPanelProps {
   isCrawling: boolean;
 }
 
+function formatEstimatedTime(totalMs: number): string {
+  const totalSeconds = Math.max(1, Math.round(totalMs / 1000));
+  if (totalSeconds < 60) {
+    return `${totalSeconds} s`;
+  }
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  if (seconds === 0) return `${minutes} min`;
+  return `${minutes} min ${seconds} s`;
+}
+
 export const CrawlConfigPanel: React.FC<CrawlConfigPanelProps> = ({
   options,
   onChangeOptions,
@@ -31,6 +42,9 @@ export const CrawlConfigPanel: React.FC<CrawlConfigPanelProps> = ({
     if (!options.targetUrl.trim()) return;
     onStartCrawl();
   };
+
+  const effectivePages = options.mode === 'single' ? 1 : options.maxPages;
+  const estimatedWaitMs = Math.max(0, effectivePages - 1) * options.requestDelayMs;
 
   return (
     <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm text-slate-800">
@@ -84,12 +98,17 @@ export const CrawlConfigPanel: React.FC<CrawlConfigPanelProps> = ({
           </div>
         </div>
 
-        <p className="text-[11px] text-slate-500 flex items-center gap-1 -mt-2">
-          <Info className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
-          <span>
-            A página inicial é sempre visitada. Se preencher <strong>Restringir ao caminho</strong> (ex: <code>/Conteudos/</code>), apenas links com esse prefixo entram na fila. Respeita <code>/robots.txt</code>.
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 -mt-2">
+          <p className="text-[11px] text-slate-500 flex items-center gap-1">
+            <Info className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+            <span>
+              A página inicial é sempre visitada. Com <strong>Restringir ao caminho</strong> (ex: <code>/Conteudos/</code>), só links com esse prefixo entram na fila. Respeita <code>/robots.txt</code>.
+            </span>
+          </p>
+          <span className="text-[11px] font-mono text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded shrink-0 self-start sm:self-auto">
+            Tempo estimado: ~{options.mode === 'single' ? '2 s' : formatEstimatedTime(estimatedWaitMs)}
           </span>
-        </p>
+        </div>
 
         {/* Configuration Options */}
         <div className="pt-3 border-t border-slate-100 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
@@ -128,27 +147,36 @@ export const CrawlConfigPanel: React.FC<CrawlConfigPanelProps> = ({
             </div>
           </div>
 
-          {/* Max Pages (up to 500) */}
+          {/* Max Pages (up to 1000) */}
           <div className="bg-slate-50 p-2.5 rounded-lg border border-slate-200">
             <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-1 flex items-center justify-between">
               <span className="flex items-center gap-1">
                 <Settings2 className="w-3 h-3 text-indigo-600" />
-                Limite de Páginas
-              </span>
-              <span className="text-indigo-600 font-mono font-bold text-xs">
-                {options.mode === 'single' ? '1 pág.' : `${options.maxPages} págs`}
+                Limite de Páginas (máx. 1000)
               </span>
             </label>
-            <div className="flex items-center gap-2 mt-2">
+            <div className="flex items-center gap-2 mt-1.5">
               <input
                 type="range"
                 min="5"
-                max="500"
+                max="1000"
                 step="5"
                 value={options.maxPages}
                 disabled={isCrawling || options.mode === 'single'}
                 onChange={(e) => onChangeOptions({ ...options, maxPages: parseInt(e.target.value, 10) })}
-                className="w-full accent-indigo-600 bg-slate-200 h-1.5 rounded cursor-pointer disabled:opacity-40"
+                className="flex-1 accent-indigo-600 bg-slate-200 h-1.5 rounded cursor-pointer disabled:opacity-40"
+              />
+              <input
+                type="number"
+                min={1}
+                max={1000}
+                value={options.mode === 'single' ? 1 : options.maxPages}
+                disabled={isCrawling || options.mode === 'single'}
+                onChange={(e) => {
+                  const val = Math.min(1000, Math.max(1, parseInt(e.target.value, 10) || 1));
+                  onChangeOptions({ ...options, maxPages: val });
+                }}
+                className="w-16 bg-white border border-slate-300 rounded px-1.5 py-0.5 text-xs font-mono font-bold text-indigo-700 text-center disabled:opacity-40"
               />
             </div>
           </div>
