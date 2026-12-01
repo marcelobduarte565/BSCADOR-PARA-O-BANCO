@@ -23,8 +23,25 @@ const PORT = 3000;
 
 app.use(express.json({ limit: '10mb' }));
 
-// Controle de crawls ativos para suportar "Parar e finalizar" com pós-processamento
-const activeCrawls = new Map<string, { stopRequested: boolean }>();
+// Controle de crawls ativos com suporte a reconexão SSE (resiliência a timeouts de proxy) e "Parar e finalizar"
+interface CrawlJob {
+  crawlId: string;
+  stopRequested: boolean;
+  status: 'crawling' | 'completed' | 'stopped';
+  targetUrl: string;
+  pageLimit: number;
+  pagesCrawled: number;
+  totalPagesQueued: number;
+  currentPageUrl: string;
+  logs: string[];
+  foundImagesMap: Map<string, any>;
+  finalizedImages: any[] | null;
+  completePayload: any | null;
+  clients: Set<Response>;
+  orphanTimer: ReturnType<typeof setTimeout> | null;
+}
+
+const activeCrawls = new Map<string, CrawlJob>();
 
 const getGeminiClient = () => {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -978,13 +995,103 @@ app.post('/api/export-sheets', async (req: Request, res: Response) => {
   }
 });
 
-// SSE Route for Streaming Crawler Progress & Live Results
+// SSE Route for Streaming Crawler Progress & Live Results (com suporte a reconexão automática via crawlId)
 app.get('/api/crawl/stream', async (req: Request, res: Response) => {
-  const targetUrlStr = req.query.url as string;
   const crawlId =
     typeof req.query.crawlId === 'string' && req.query.crawlId.trim()
       ? req.query.crawlId.trim()
       : `crawl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const isResumeRequest = req.query.resume === '1';
+
+  const setupSseHeaders = (response: Response) => {
+    response.setHeader('Content-Type', 'text/event-stream');
+    response.setHeader('Cache-Control', 'no-cache, no-transform');
+    response.setHeader('Connection', 'keep-alive');
+    response.setHeader('X-Accel-Buffering', 'no');
+    response.flushHeaders();
+  };
+
+  const writeSseEvent = (response: Response, event: string, data: any) => {
+    if (response.writableEnded) return;
+    try {
+      response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      if (typeof (response as any).flush === 'function') {
+        (response as any).flush();
+      }
+    } catch {
+      // cliente desconectado
+    }
+  };
+
+  // Se for reconexão de uma varredura existente em andamento ou recém-concluída
+  const existingJob = activeCrawls.get(crawlId);
+  if (existingJob) {
+    setupSseHeaders(res);
+    if (existingJob.orphanTimer) {
+      clearTimeout(existingJob.orphanTimer);
+      existingJob.orphanTimer = null;
+    }
+    existingJob.clients.add(res);
+
+    const heartbeat = setInterval(() => {
+      if (res.writableEnded) {
+        clearInterval(heartbeat);
+        return;
+      }
+      try {
+        res.write(': keep-alive\n\n');
+      } catch {
+        clearInterval(heartbeat);
+      }
+    }, 15000);
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      existingJob.clients.delete(res);
+      if (existingJob.clients.size === 0 && existingJob.status === 'crawling') {
+        existingJob.orphanTimer = setTimeout(() => {
+          if (existingJob.clients.size === 0 && existingJob.status === 'crawling') {
+            existingJob.stopRequested = true;
+          }
+        }, 120000);
+      }
+    });
+
+    writeSseEvent(res, 'init', {
+      status: existingJob.status,
+      crawlId: existingJob.crawlId,
+      targetUrl: existingJob.targetUrl,
+      maxPages: existingJob.pageLimit,
+      resumed: true,
+    });
+
+    writeSseEvent(res, 'snapshot', {
+      pagesCrawled: existingJob.pagesCrawled,
+      pageLimit: existingJob.pageLimit,
+      totalPagesQueued: existingJob.totalPagesQueued,
+      currentPageUrl: existingJob.currentPageUrl,
+      logs: existingJob.logs,
+      images: existingJob.finalizedImages || Array.from(existingJob.foundImagesMap.values()),
+    });
+
+    if (existingJob.status !== 'crawling' && existingJob.completePayload) {
+      if (existingJob.finalizedImages) {
+        writeSseEvent(res, 'images_finalized', { images: existingJob.finalizedImages });
+      }
+      writeSseEvent(res, 'complete', existingJob.completePayload);
+      clearInterval(heartbeat);
+      existingJob.clients.delete(res);
+      res.end();
+    }
+    return;
+  }
+
+  if (isResumeRequest) {
+    res.status(404).json({ error: 'Varredura não encontrada para reconexão.' });
+    return;
+  }
+
+  const targetUrlStr = req.query.url as string;
   const maxPages = Math.min(Math.max(parseInt((req.query.maxPages as string) || '20', 10) || 20, 1), 1000);
   const sameDomainOnly = req.query.sameDomainOnly !== 'false';
   const extractBackgrounds = req.query.extractBackgrounds !== 'false';
@@ -1026,67 +1133,83 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
     return;
   }
 
-  const targetHost = startParsed.hostname.toLowerCase();
+  let targetHost = startParsed.hostname.toLowerCase();
+  let baseTargetHost = targetHost.replace(/^www\./, '');
   const startOrigin = startParsed.origin;
+  const pageLimit = mode === 'single' ? 1 : maxPages;
 
   clearAllowedDomains();
   addAllowedDomain(targetHost);
+  if (baseTargetHost !== targetHost) {
+    addAllowedDomain(baseTargetHost);
+  }
 
-  const crawlControl = { stopRequested: false };
-  activeCrawls.set(crawlId, crawlControl);
+  const job: CrawlJob = {
+    crawlId,
+    stopRequested: false,
+    status: 'crawling',
+    targetUrl: startParsed.href,
+    pageLimit,
+    pagesCrawled: 0,
+    totalPagesQueued: 1,
+    currentPageUrl: startParsed.href,
+    logs: [],
+    foundImagesMap: new Map<string, any>(),
+    finalizedImages: null,
+    completePayload: null,
+    clients: new Set<Response>(),
+    orphanTimer: null,
+  };
+  activeCrawls.set(crawlId, job);
 
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
-  res.setHeader('Connection', 'keep-alive');
-  res.setHeader('X-Accel-Buffering', 'no');
-  res.flushHeaders();
-
-  let isClosed = false;
-  req.on('close', () => {
-    isClosed = true;
-    activeCrawls.delete(crawlId);
-  });
+  setupSseHeaders(res);
+  job.clients.add(res);
 
   const sendEvent = (event: string, data: any) => {
-    if (isClosed || res.writableEnded) return;
-    try {
-      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-      if (typeof (res as any).flush === 'function') {
-        (res as any).flush();
-      }
-    } catch {
-      // socket fechado
+    for (const client of job.clients) {
+      writeSseEvent(client, event, data);
     }
   };
 
   const heartbeat = setInterval(() => {
-    if (isClosed || res.writableEnded) {
-      clearInterval(heartbeat);
-      return;
-    }
-    try {
-      res.write(': keep-alive\n\n');
-    } catch {
-      clearInterval(heartbeat);
+    for (const client of job.clients) {
+      if (!client.writableEnded) {
+        try {
+          client.write(': keep-alive\n\n');
+        } catch {
+          job.clients.delete(client);
+        }
+      }
     }
   }, 15000);
+
+  req.on('close', () => {
+    job.clients.delete(res);
+    // Se nenhum cliente estiver conectado (ex.: timeout de proxy do Cloud Run), aguarda 2 min para reconexão antes de encerrar
+    if (job.clients.size === 0 && job.status === 'crawling') {
+      job.orphanTimer = setTimeout(() => {
+        if (job.clients.size === 0 && job.status === 'crawling') {
+          job.stopRequested = true;
+        }
+      }, 120000);
+    }
+  });
 
   const visitedUrls = new Set<string>();
   const visitedPageTitles: string[] = [];
   const queue: string[] = [startParsed.href];
   const queuedUrlsSet = new Set<string>([startParsed.href]);
   const skippedRobotsLogged = new Set<string>();
-  const foundImagesMap = new Map<string, any>();
-  const logs: string[] = [];
+  let firstPageHttpStatus: number | null = null;
+  let firstPageErrorText: string | null = null;
+  let matchingPathLinksQueued = 0;
 
   const addLog = (msg: string) => {
     const timeStr = new Date().toLocaleTimeString('pt-BR');
     const logLine = `[${timeStr}] ${msg}`;
-    logs.push(logLine);
+    job.logs.push(logLine);
     sendEvent('log', { message: logLine });
   };
-
-  const pageLimit = mode === 'single' ? 1 : maxPages;
 
   addLog(`Iniciando escaneamento de: ${startParsed.href}`);
   addLog(`Modo: ${mode === 'single' ? 'Página Única' : 'Varredura Completa do Site'}`);
@@ -1109,8 +1232,6 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
     maxPages: pageLimit,
   });
 
-  let pagesCrawled = 0;
-
   const registerImage = (params: {
     imageUrl: string;
     pageUrl: string;
@@ -1126,7 +1247,7 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
 
     const key = normalizeImageKey(imageUrl);
     const cleanedTitle = cleanPageTitle(rawPageTitle);
-    const existing = foundImagesMap.get(key);
+    const existing = job.foundImagesMap.get(key);
 
     if (existing) {
       const alreadyOnPage = existing.pages.some((p: { url: string }) => p.url === pageUrl);
@@ -1158,7 +1279,7 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
     const staticCheck = detectStaticBoilerplate(imageUrl, tagType, filename);
 
     const imgObj = {
-      id: `img_${foundImagesMap.size + 1}_${Date.now()}`,
+      id: `img_${job.foundImagesMap.size + 1}_${Date.now()}`,
       imageUrl,
       pageUrl,
       pageTitle: cleanedTitle,
@@ -1186,13 +1307,13 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
       boilerplateReason: staticCheck.reason,
     };
 
-    foundImagesMap.set(key, imgObj);
+    job.foundImagesMap.set(key, imgObj);
     sendEvent('image_found', imgObj);
     return true;
   };
 
   // Escopo isolado por página para liberar HTML e árvore Cheerio imediatamente após cada página
-  const fetchAndProcessPage = async (cleanUrl: string) => {
+  const fetchAndProcessPage = async (cleanUrl: string, isFirstPage: boolean) => {
     const parsedOrigin = new URL(cleanUrl).origin;
     const response = await safeFetch(cleanUrl, {
       headers: {
@@ -1205,8 +1326,23 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
       requireAllowlist: false,
     });
 
+    const finalPageUrl = response.url || cleanUrl;
+    if (isFirstPage && finalPageUrl) {
+      try {
+        const finalHost = new URL(finalPageUrl).hostname.toLowerCase();
+        targetHost = finalHost;
+        baseTargetHost = finalHost.replace(/^www\./, '');
+        addAllowedDomain(finalHost);
+      } catch {
+        // ignora
+      }
+    }
+
     if (!response.ok) {
-      addLog(`Aviso: Página retornou status HTTP ${response.status}: ${cleanUrl}`);
+      if (isFirstPage) {
+        firstPageHttpStatus = response.status;
+      }
+      addLog(`Aviso: Página retornou status HTTP ${response.status}: ${finalPageUrl}`);
       return;
     }
 
@@ -1236,12 +1372,12 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
       const { caption, sourceCredit } = extractCaptionAndCredit($, el);
 
       if (src) {
-        const absoluteImgUrl = resolveUrl(src, cleanUrl);
+        const absoluteImgUrl = resolveUrl(src, finalPageUrl);
         if (absoluteImgUrl) {
           if (
             registerImage({
               imageUrl: absoluteImgUrl,
-              pageUrl: cleanUrl,
+              pageUrl: finalPageUrl,
               rawPageTitle,
               alt,
               tagType: 'img',
@@ -1259,13 +1395,13 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
       if (srcset) {
         const srcsetUrls = srcset.split(',').map((item) => item.trim().split(' ')[0]);
         for (const sUrl of srcsetUrls) {
-          const absoluteImgUrl = resolveUrl(sUrl, cleanUrl);
+          const absoluteImgUrl = resolveUrl(sUrl, finalPageUrl);
           if (absoluteImgUrl) {
             const altText = alt ? `${alt} (srcset)` : 'Imagem (srcset)';
             if (
               registerImage({
                 imageUrl: absoluteImgUrl,
-                pageUrl: cleanUrl,
+                pageUrl: finalPageUrl,
                 rawPageTitle,
                 alt: altText,
                 tagType: 'srcset',
@@ -1289,12 +1425,12 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
         const { caption, sourceCredit } = extractCaptionAndCredit($, el);
         const srcsetUrls = srcset.split(',').map((item) => item.trim().split(' ')[0]);
         for (const sUrl of srcsetUrls) {
-          const absoluteImgUrl = resolveUrl(sUrl, cleanUrl);
+          const absoluteImgUrl = resolveUrl(sUrl, finalPageUrl);
           if (absoluteImgUrl) {
             if (
               registerImage({
                 imageUrl: absoluteImgUrl,
-                pageUrl: cleanUrl,
+                pageUrl: finalPageUrl,
                 rawPageTitle,
                 alt: 'Fonte da Imagem (<picture>)',
                 tagType: 'source',
@@ -1320,12 +1456,12 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
           const { caption, sourceCredit } = extractCaptionAndCredit($, el);
           for (const match of bgMatches) {
             const rawUrl = match.replace(/url\(['"]?/, '').replace(/['"]?\)/, '');
-            const absoluteImgUrl = resolveUrl(rawUrl, cleanUrl);
+            const absoluteImgUrl = resolveUrl(rawUrl, finalPageUrl);
             if (absoluteImgUrl && !absoluteImgUrl.startsWith('data:font')) {
               if (
                 registerImage({
                   imageUrl: absoluteImgUrl,
-                  pageUrl: cleanUrl,
+                  pageUrl: finalPageUrl,
                   rawPageTitle,
                   alt: 'Imagem de Fundo CSS (background-image)',
                   tagType: 'background',
@@ -1346,12 +1482,12 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
     $('link[rel*="icon"], link[rel*="apple-touch-icon"]').each((_, el) => {
       const href = $(el).attr('href');
       if (href) {
-        const absoluteImgUrl = resolveUrl(href, cleanUrl);
+        const absoluteImgUrl = resolveUrl(href, finalPageUrl);
         if (absoluteImgUrl) {
           if (
             registerImage({
               imageUrl: absoluteImgUrl,
-              pageUrl: cleanUrl,
+              pageUrl: finalPageUrl,
               rawPageTitle,
               alt: 'Ícone do Site (Favicon / Icon)',
               tagType: 'link',
@@ -1369,12 +1505,12 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
     $('meta[property="og:image"], meta[name="og:image"], meta[name="twitter:image"], meta[property="twitter:image"]').each((_, el) => {
       const content = $(el).attr('content');
       if (content) {
-        const absoluteImgUrl = resolveUrl(content, cleanUrl);
+        const absoluteImgUrl = resolveUrl(content, finalPageUrl);
         if (absoluteImgUrl) {
           if (
             registerImage({
               imageUrl: absoluteImgUrl,
-              pageUrl: cleanUrl,
+              pageUrl: finalPageUrl,
               rawPageTitle,
               alt: 'Meta Tag Imagem (og:image / twitter:image)',
               tagType: 'meta',
@@ -1393,7 +1529,7 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
     $('a[href]').each((_, el) => {
       const href = $(el).attr('href');
       if (href) {
-        const absoluteImgUrl = resolveUrl(href, cleanUrl);
+        const absoluteImgUrl = resolveUrl(href, finalPageUrl);
         if (absoluteImgUrl) {
           const isImageExtension = /\.(png|jpg|jpeg|gif|webp|svg|avif|bmp|ico)(\?.*)?$/i.test(absoluteImgUrl);
           const isImagePath =
@@ -1408,7 +1544,7 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
             if (
               registerImage({
                 imageUrl: absoluteImgUrl,
-                pageUrl: cleanUrl,
+                pageUrl: finalPageUrl,
                 rawPageTitle,
                 alt: linkText ? `Link: ${linkText}` : 'Imagem (Link <a>)',
                 tagType: 'a',
@@ -1431,7 +1567,7 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
       const { caption, sourceCredit } = extractCaptionAndCredit($, el);
       for (const [attrName, attrVal] of Object.entries(attribs)) {
         if (attrName.startsWith('data-') && typeof attrVal === 'string' && attrVal) {
-          const absoluteImgUrl = resolveUrl(attrVal, cleanUrl);
+          const absoluteImgUrl = resolveUrl(attrVal, finalPageUrl);
           if (absoluteImgUrl) {
             const isImg =
               /\.(png|jpg|jpeg|gif|webp|svg|avif|bmp|ico)(\?.*)?$/i.test(absoluteImgUrl) ||
@@ -1440,7 +1576,7 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
               if (
                 registerImage({
                   imageUrl: absoluteImgUrl,
-                  pageUrl: cleanUrl,
+                  pageUrl: finalPageUrl,
                   rawPageTitle,
                   alt: `Atributo ${attrName}`,
                   tagType: attrName,
@@ -1459,25 +1595,31 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
 
     addLog(`Página concluída: +${newImagesFromPage} imagens únicas descobertas.`);
 
-    // Descoberta de links internos com Set para checar duplicatas
-    if (mode === 'site' && pagesCrawled < pageLimit && !crawlControl.stopRequested) {
+    // Descoberta de links internos com Set para checar duplicatas e tolerância a www./case do pathPrefix
+    if (mode === 'site' && job.pagesCrawled < pageLimit && !job.stopRequested) {
+      const lowerPrefix = pathPrefix.toLowerCase();
       $('a[href]').each((_, el) => {
         const href = $(el).attr('href');
         if (!href) return;
-        const absoluteLink = resolveUrl(href, cleanUrl);
+        const absoluteLink = resolveUrl(href, finalPageUrl);
         if (!absoluteLink) return;
 
         try {
           const linkParsed = new URL(absoluteLink);
           const linkHost = linkParsed.hostname.toLowerCase();
-          const isSameDomain = linkHost === targetHost || linkHost.endsWith('.' + targetHost);
+          const linkBaseHost = linkHost.replace(/^www\./, '');
+          const isSameDomain =
+            linkHost === targetHost ||
+            linkHost.endsWith('.' + targetHost) ||
+            linkBaseHost === baseTargetHost ||
+            linkHost.endsWith('.' + baseTargetHost);
 
           const pathnameLower = linkParsed.pathname.toLowerCase();
           const isStaticAsset = /\.(png|jpg|jpeg|gif|webp|svg|pdf|zip|rar|mp4|mp3|doc|docx|xls|xlsx|css|js|json|xml)$/.test(
             pathnameLower
           );
 
-          const matchesPathPrefix = !pathPrefix || linkParsed.pathname.startsWith(pathPrefix);
+          const matchesPathPrefix = !lowerPrefix || pathnameLower.startsWith(lowerPrefix);
 
           if ((!sameDomainOnly || isSameDomain) && !isStaticAsset && matchesPathPrefix) {
             linkParsed.hash = '';
@@ -1491,6 +1633,8 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
               return;
             }
 
+            if (lowerPrefix) matchingPathLinksQueued++;
+
             if (!visitedUrls.has(cleanLink) && !queuedUrlsSet.has(cleanLink)) {
               queuedUrlsSet.add(cleanLink);
               queue.push(cleanLink);
@@ -1503,8 +1647,8 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
     }
   };
 
-  while (queue.length > 0 && pagesCrawled < pageLimit) {
-    if (isClosed || crawlControl.stopRequested) break;
+  while (queue.length > 0 && job.pagesCrawled < pageLimit) {
+    if (job.stopRequested) break;
     const currentUrl = queue.shift()!;
 
     let cleanUrl = currentUrl;
@@ -1533,46 +1677,75 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
       continue;
     }
 
-    if (pagesCrawled > 0) {
+    if (job.pagesCrawled > 0) {
       await sleep(requestDelayMs);
-      if (isClosed || crawlControl.stopRequested) break;
+      if (job.stopRequested) break;
     }
 
+    const isFirstPage = job.pagesCrawled === 0;
     visitedUrls.add(cleanUrl);
     addAllowedDomain(cleanUrl);
-    pagesCrawled++;
+    job.pagesCrawled++;
+    job.currentPageUrl = cleanUrl;
+    job.totalPagesQueued = queue.length + visitedUrls.size;
 
-    addLog(`Analisando página [${pagesCrawled}/${pageLimit}]: ${cleanUrl}`);
+    addLog(`Analisando página [${job.pagesCrawled}/${pageLimit}]: ${cleanUrl}`);
 
     sendEvent('page_start', {
       currentPageUrl: cleanUrl,
-      pagesCrawled,
+      pagesCrawled: job.pagesCrawled,
       pageLimit,
-      totalPagesQueued: queue.length + visitedUrls.size,
+      totalPagesQueued: job.totalPagesQueued,
     });
 
     try {
-      await fetchAndProcessPage(cleanUrl);
+      await fetchAndProcessPage(cleanUrl, isFirstPage);
     } catch (pageError: any) {
+      if (isFirstPage) {
+        firstPageErrorText = pageError.message || 'Falha de requisição';
+      }
       addLog(`Erro ao acessar ${cleanUrl}: ${pageError.message || 'Falha de requisição'}`);
     }
+
+    job.totalPagesQueued = queue.length + visitedUrls.size;
 
     // Evento page_done a cada página para atualizar barra de progresso em tempo real
     sendEvent('page_done', {
       currentPageUrl: cleanUrl,
-      pagesCrawled,
+      pagesCrawled: job.pagesCrawled,
       pageLimit,
-      totalPagesQueued: queue.length + visitedUrls.size,
-      uniqueImagesCount: foundImagesMap.size,
+      totalPagesQueued: job.totalPagesQueued,
+      uniqueImagesCount: job.foundImagesMap.size,
     });
   }
 
-  if (crawlControl.stopRequested) {
-    addLog(`Varredura interrompida pelo usuário em ${pagesCrawled} página(s). Executando pós-processamento...`);
+  let stopReason = '';
+  let hasFatalPageError = false;
+  if (job.stopRequested) {
+    stopReason =
+      job.clients.size === 0
+        ? 'Conexão encerrada pelo navegador por tempo prolongado sem reconexão.'
+        : 'Varredura interrompida pelo usuário ("Parar e finalizar").';
+    addLog(`Varredura interrompida em ${job.pagesCrawled} página(s). Executando pós-processamento...`);
+  } else if (firstPageHttpStatus) {
+    hasFatalPageError = true;
+    stopReason =
+      firstPageHttpStatus === 403
+        ? `O site alvo bloqueou o acesso automatizado na página inicial (HTTP 403). Tente outro portal (ex.: Só Geografia).`
+        : `A página inicial retornou erro HTTP ${firstPageHttpStatus}.`;
+  } else if (firstPageErrorText) {
+    hasFatalPageError = true;
+    stopReason = `Falha ao acessar a página inicial: ${firstPageErrorText}`;
+  } else if (job.pagesCrawled >= pageLimit) {
+    stopReason = `Limite configurado de ${pageLimit} página(s) atingido.`;
+  } else if (mode === 'site' && pathPrefix && matchingPathLinksQueued === 0 && job.pagesCrawled <= 1) {
+    stopReason = `Nenhum link encontrado iniciando com "${pathPrefix}" na página inicial.`;
+  } else {
+    stopReason = `Fila concluída: todas as ${job.pagesCrawled} página(s) alcançáveis dentro do escopo foram analisadas.`;
   }
 
   // Pós-processamento final (executa também ao clicar em "Parar e finalizar")
-  const allImages = Array.from(foundImagesMap.values());
+  const allImages = Array.from(job.foundImagesMap.values());
 
   const commonSuffix = detectCommonTitleSuffix(visitedPageTitles);
   if (commonSuffix) {
@@ -1600,7 +1773,7 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
     );
   }
 
-  if (!isClosed && allImages.length > 0) {
+  if (allImages.length > 0) {
     addLog(`Verificando dimensões reais de ${allImages.length} imagens únicas (6 conexões simultâneas)...`);
     await populateDimensionsBatch(allImages, 6);
     const detectedDims = allImages.filter((i) => Boolean(i.dimensions)).length;
@@ -1621,8 +1794,8 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
     }
 
     // Regra de frequência (> X% das páginas quando >= 5 páginas visitadas)
-    if (!img.isBoilerplate && pagesCrawled >= 5) {
-      const pct = (img.pages.length / pagesCrawled) * 100;
+    if (!img.isBoilerplate && job.pagesCrawled >= 5) {
+      const pct = (img.pages.length / job.pagesCrawled) * 100;
       if (pct > boilerplateThresholdPercent) {
         img.isBoilerplate = true;
         img.boilerplateReason = `Aparece em ${Math.round(pct)}% das páginas (>${boilerplateThresholdPercent}%)`;
@@ -1649,8 +1822,14 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
         // data URI ou URL malformada
       }
       if (imgHost) {
-        const isDifferentDomain = imgHost !== targetHost && !imgHost.endsWith('.' + targetHost);
-        const isOutsidePathPrefix = Boolean(pathPrefix) && !imgPath.startsWith(pathPrefix);
+        const imgBaseHost = imgHost.replace(/^www\./, '');
+        const isDifferentDomain =
+          imgHost !== targetHost &&
+          !imgHost.endsWith('.' + targetHost) &&
+          imgBaseHost !== baseTargetHost &&
+          !imgHost.endsWith('.' + baseTargetHost);
+        const isOutsidePathPrefix =
+          Boolean(pathPrefix) && !imgPath.toLowerCase().startsWith(pathPrefix.toLowerCase());
         if (isDifferentDomain || isOutsidePathPrefix) {
           img.isBoilerplate = true;
           img.boilerplateReason = 'Sem dimensões e fora da área de conteúdo';
@@ -1664,25 +1843,45 @@ app.get('/api/crawl/stream', async (req: Request, res: Response) => {
   }
 
   const contentCount = allImages.length - boilerplateCount;
+  addLog(`Motivo do encerramento: ${stopReason}`);
   addLog(
-    `Varredura finalizada. ${pagesCrawled} páginas analisadas • ${contentCount} de conteúdo / ${boilerplateCount} descartadas.`
+    `Varredura finalizada. ${job.pagesCrawled} páginas analisadas • ${contentCount} de conteúdo / ${boilerplateCount} descartadas.`
   );
 
   clearInterval(heartbeat);
-  activeCrawls.delete(crawlId);
+  if (job.orphanTimer) {
+    clearTimeout(job.orphanTimer);
+    job.orphanTimer = null;
+  }
 
-  sendEvent('images_finalized', { images: allImages });
-  sendEvent('complete', {
-    status: crawlControl.stopRequested ? 'stopped' : 'completed',
-    pagesCrawled,
+  job.status = job.stopRequested ? 'stopped' : 'completed';
+  job.finalizedImages = allImages;
+  job.completePayload = {
+    status: job.status,
+    pagesCrawled: job.pagesCrawled,
     totalImagesFound: allImages.length,
     contentCount,
     boilerplateCount,
-    stoppedEarly: crawlControl.stopRequested,
-    logs,
-  });
+    stoppedEarly: job.stopRequested,
+    stopReason,
+    hasFatalPageError,
+    logs: job.logs,
+  };
 
-  res.end();
+  sendEvent('images_finalized', { images: allImages });
+  sendEvent('complete', job.completePayload);
+
+  for (const client of job.clients) {
+    if (!client.writableEnded) {
+      client.end();
+    }
+  }
+  job.clients.clear();
+
+  // Mantém o estado final em memória por 10 min caso o cliente reconecte logo após o fim
+  setTimeout(() => {
+    activeCrawls.delete(crawlId);
+  }, 10 * 60 * 1000);
 });
 
 // Start Express Server with Vite Middleware

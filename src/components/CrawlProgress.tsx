@@ -12,8 +12,8 @@ export const CrawlProgress: React.FC<CrawlProgressProps> = ({ progress, onStopCr
 
   const isCrawling = progress.status === 'crawling';
   const isStopping = progress.status === 'stopping';
-  const isCompleted = progress.status === 'completed';
-  const isError = progress.status === 'error';
+  const isCompleted = progress.status === 'completed' && !progress.hasFatalPageError;
+  const isError = progress.status === 'error' || (progress.status === 'completed' && Boolean(progress.hasFatalPageError));
   const isStopped = progress.status === 'stopped';
 
   const denominator = Math.min(
@@ -66,7 +66,7 @@ export const CrawlProgress: React.FC<CrawlProgressProps> = ({ progress, onStopCr
                 {isCrawling && 'Varrendo site e indexando imagens...'}
                 {isStopping && 'Finalizando varredura e analisando dimensões/filtros...'}
                 {isCompleted && 'Escaneamento Concluído com Sucesso!'}
-                {isError && 'Erro ao Escanear'}
+                {isError && 'Varredura bloqueada ou sem acesso ao site'}
                 {isStopped &&
                   (progress.interruptedAtPages !== undefined
                     ? `Varredura interrompida em ${progress.interruptedAtPages} página(s)`
@@ -77,6 +77,11 @@ export const CrawlProgress: React.FC<CrawlProgressProps> = ({ progress, onStopCr
                 {progress.pageLimit ? ` / ${progress.pageLimit}` : ''} páginas
               </span>
             </div>
+            {(isCompleted || isError || isStopped) && progress.stopReason && (
+              <p className={`text-[11px] mt-0.5 ${isError ? 'text-rose-700 font-medium' : 'text-slate-600'}`}>
+                {progress.stopReason}
+              </p>
+            )}
             {isStopped && progress.uniqueImagesCount > 0 && (
               <p className="text-[11px] text-amber-700 mt-0.5">
                 As {progress.uniqueImagesCount} imagens já capturadas foram mantidas e podem ser exportadas normalmente.

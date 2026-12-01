@@ -25,13 +25,13 @@ import { initAuth, googleSignIn, clearCachedToken, logout } from './utils/google
 export default function App() {
   // Crawl Options
   const [options, setOptions] = useState<CrawlOptions>({
-    targetUrl: 'https://educa.ibge.gov.br/',
+    targetUrl: 'https://www.sogeografia.com.br',
     maxPages: 20,
     sameDomainOnly: true,
     extractBackgrounds: true,
     extractSvg: true,
     mode: 'site',
-    pathPrefix: '',
+    pathPrefix: '/Conteudos/',
     requestDelayMs: 1000,
     boilerplateThresholdPercent: 20,
     minDimensionPx: 100,
@@ -68,9 +68,12 @@ export default function App() {
   const [googleUser, setGoogleUser] = useState<User | null>(null);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
 
-  // SSE EventSource ref & Crawl ID ref
+  // SSE EventSource ref & Crawl ID / reconnect refs
   const eventSourceRef = useRef<EventSource | null>(null);
   const activeCrawlIdRef = useRef<string | null>(null);
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reconnectAttemptsRef = useRef<number>(0);
+  const crawlFinishedRef = useRef<boolean>(false);
 
   // Initialize Firebase Auth listener & cleanup SSE on unmount
   useEffect(() => {
@@ -87,6 +90,9 @@ export default function App() {
     );
     return () => {
       unsubscribe();
+      if (reconnectTimerRef.current) {
+        clearTimeout(reconnectTimerRef.current);
+      }
       if (eventSourceRef.current) {
         eventSourceRef.current.close();
       }
@@ -208,51 +214,53 @@ export default function App() {
     }
   };
 
-  // Start Crawl
-  const handleStartCrawl = () => {
+  // Attach SSE listeners with automatic resume on proxy/network drop
+  const connectCrawlSse = (streamUrl: string, crawlId: string, isResume: boolean) => {
     if (eventSourceRef.current) {
       eventSourceRef.current.close();
     }
 
-    const crawlId = `crawl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    activeCrawlIdRef.current = crawlId;
-
-    setImages([]);
-    setSelectedIds(new Set());
-    setDescribeMessage(null);
-    setProgress({
-      status: 'crawling',
-      pagesCrawled: 0,
-      pageLimit: options.mode === 'single' ? 1 : options.maxPages,
-      totalPagesQueued: 1,
-      currentPageUrl: options.targetUrl,
-      totalImagesFound: 0,
-      uniqueImagesCount: 0,
-      logs: [],
-    });
-
-    const params = new URLSearchParams({
-      crawlId,
-      url: options.targetUrl,
-      maxPages: options.maxPages.toString(),
-      sameDomainOnly: options.sameDomainOnly.toString(),
-      extractBackgrounds: options.extractBackgrounds.toString(),
-      mode: options.mode,
-      pathPrefix: options.pathPrefix.trim(),
-      requestDelayMs: options.requestDelayMs.toString(),
-      boilerplateThresholdPercent: options.boilerplateThresholdPercent.toString(),
-      minDimensionPx: options.minDimensionPx.toString(),
-    });
-
-    const sse = new EventSource(`/api/crawl/stream?${params.toString()}`);
+    const sse = new EventSource(streamUrl);
     eventSourceRef.current = sse;
 
     sse.addEventListener('init', (e) => {
+      reconnectAttemptsRef.current = 0;
       const data = JSON.parse(e.data);
       setProgress((prev) => ({
         ...prev,
-        status: 'crawling',
+        status: prev.status === 'stopping' ? 'stopping' : 'crawling',
         pageLimit: data.maxPages || prev.pageLimit,
+      }));
+    });
+
+    sse.addEventListener('snapshot', (e) => {
+      const data = JSON.parse(e.data);
+      if (Array.isArray(data.images)) {
+        setImages((prev) => {
+          const prevMap = new Map<string, ExtractedImage>(prev.map((p) => [p.id, p]));
+          return (data.images as ExtractedImage[]).map((img) => {
+            const old = prevMap.get(img.id);
+            return old?.aiDescription
+              ? {
+                  ...img,
+                  aiDescription: old.aiDescription,
+                  aiType: old.aiType,
+                  aiThemes: old.aiThemes,
+                  aiSource: old.aiSource,
+                }
+              : img;
+          });
+        });
+      }
+      setProgress((prev) => ({
+        ...prev,
+        pagesCrawled: data.pagesCrawled ?? prev.pagesCrawled,
+        pageLimit: data.pageLimit ?? prev.pageLimit,
+        totalPagesQueued: data.totalPagesQueued ?? prev.totalPagesQueued,
+        currentPageUrl: data.currentPageUrl ?? prev.currentPageUrl,
+        totalImagesFound: Array.isArray(data.images) ? data.images.length : prev.totalImagesFound,
+        uniqueImagesCount: Array.isArray(data.images) ? data.images.length : prev.uniqueImagesCount,
+        logs: Array.isArray(data.logs) ? data.logs : prev.logs,
       }));
     });
 
@@ -289,6 +297,7 @@ export default function App() {
     sse.addEventListener('image_found', (e) => {
       const imgObj = JSON.parse(e.data) as ExtractedImage;
       setImages((prev) => {
+        if (prev.some((i) => i.id === imgObj.id)) return prev;
         const next = [imgObj, ...prev];
         setProgress((p) => ({
           ...p,
@@ -317,12 +326,19 @@ export default function App() {
     });
 
     sse.addEventListener('complete', (e) => {
+      crawlFinishedRef.current = true;
+      if (reconnectTimerRef.current) {
+        clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
       const data = JSON.parse(e.data);
       setProgress((prev) => ({
         ...prev,
         status: data.stoppedEarly ? 'stopped' : 'completed',
         pagesCrawled: data.pagesCrawled,
         interruptedAtPages: data.stoppedEarly ? data.pagesCrawled : undefined,
+        stopReason: data.stopReason,
+        hasFatalPageError: Boolean(data.hasFatalPageError),
       }));
       sse.close();
       eventSourceRef.current = null;
@@ -330,26 +346,103 @@ export default function App() {
     });
 
     sse.onerror = () => {
-      if (sse.readyState === EventSource.CLOSED) {
+      if (crawlFinishedRef.current || activeCrawlIdRef.current !== crawlId) {
+        sse.close();
         return;
       }
-      // Preserva tudo que já chegou se a conexão SSE cair no meio
+
+      sse.close();
+      eventSourceRef.current = null;
+
+      // Tenta reconectar automaticamente (sobrevive a timeouts de ~5 min do proxy/Cloud Run em varreduras longas)
+      if (reconnectAttemptsRef.current < 6) {
+        reconnectAttemptsRef.current += 1;
+        const attempt = reconnectAttemptsRef.current;
+        if (!isResume || attempt === 1) {
+          setProgress((prev) => ({
+            ...prev,
+            logs: [
+              ...prev.logs,
+              `[${new Date().toLocaleTimeString('pt-BR')}] Conexão SSE oscilou; reconectando automaticamente (tentativa ${attempt}/6)...`,
+            ],
+          }));
+        }
+        reconnectTimerRef.current = setTimeout(() => {
+          if (crawlFinishedRef.current || activeCrawlIdRef.current !== crawlId) return;
+          const resumeParams = new URLSearchParams({ crawlId, resume: '1' });
+          connectCrawlSse(`/api/crawl/stream?${resumeParams.toString()}`, crawlId, true);
+        }, 1500);
+        return;
+      }
+
+      // Preserva tudo que já chegou se a conexão cair definitivamente
       setProgress((prev) => {
         if (prev.status === 'completed' || prev.status === 'stopped') return prev;
         return {
           ...prev,
           status: 'stopped',
           interruptedAtPages: prev.pagesCrawled,
+          stopReason: 'A conexão com o servidor caiu e não pôde ser restabelecida. Resultados parciais preservados.',
           logs: [
             ...prev.logs,
             `[${new Date().toLocaleTimeString('pt-BR')}] Varredura interrompida em ${prev.pagesCrawled} página(s). Resultados parciais mantidos.`,
           ],
         };
       });
-      sse.close();
-      eventSourceRef.current = null;
       activeCrawlIdRef.current = null;
     };
+  };
+
+  // Start Crawl
+  const handleStartCrawl = (overrideOptions?: Partial<CrawlOptions>) => {
+    const effectiveOptions = overrideOptions ? { ...options, ...overrideOptions } : options;
+    if (overrideOptions) {
+      setOptions(effectiveOptions);
+    }
+
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    if (eventSourceRef.current) {
+      eventSourceRef.current.close();
+    }
+
+    const crawlId = `crawl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    activeCrawlIdRef.current = crawlId;
+    crawlFinishedRef.current = false;
+    reconnectAttemptsRef.current = 0;
+
+    setImages([]);
+    setSelectedIds(new Set());
+    setDescribeMessage(null);
+    setProgress({
+      status: 'crawling',
+      pagesCrawled: 0,
+      pageLimit: effectiveOptions.mode === 'single' ? 1 : effectiveOptions.maxPages,
+      totalPagesQueued: 1,
+      currentPageUrl: effectiveOptions.targetUrl,
+      totalImagesFound: 0,
+      uniqueImagesCount: 0,
+      logs: [],
+      stopReason: undefined,
+      hasFatalPageError: false,
+    });
+
+    const params = new URLSearchParams({
+      crawlId,
+      url: effectiveOptions.targetUrl,
+      maxPages: effectiveOptions.maxPages.toString(),
+      sameDomainOnly: effectiveOptions.sameDomainOnly.toString(),
+      extractBackgrounds: effectiveOptions.extractBackgrounds.toString(),
+      mode: effectiveOptions.mode,
+      pathPrefix: effectiveOptions.pathPrefix.trim(),
+      requestDelayMs: effectiveOptions.requestDelayMs.toString(),
+      boilerplateThresholdPercent: effectiveOptions.boilerplateThresholdPercent.toString(),
+      minDimensionPx: effectiveOptions.minDimensionPx.toString(),
+    });
+
+    connectCrawlSse(`/api/crawl/stream?${params.toString()}`, crawlId, false);
   };
 
   // On-demand Gemini AI description for up to 20 selected images
@@ -670,18 +763,16 @@ export default function App() {
               <div className="flex items-center justify-center gap-2 flex-wrap">
                 <button
                   type="button"
-                  onClick={() => {
-                    setOptions((prev) => ({
-                      ...prev,
-                      targetUrl: 'https://educa.ibge.gov.br/',
-                      pathPrefix: '',
-                    }));
-                    setTimeout(handleStartCrawl, 100);
-                  }}
+                  onClick={() =>
+                    handleStartCrawl({
+                      targetUrl: 'https://www.sogeografia.com.br',
+                      pathPrefix: '/Conteudos/',
+                    })
+                  }
                   className="px-4 py-2 bg-emerald-500 hover:bg-emerald-600 text-white font-semibold text-xs uppercase tracking-wider rounded transition-colors shadow-xs flex items-center gap-1.5"
                 >
                   <Sparkles className="w-3.5 h-3.5" />
-                  <span>Testar com IBGE Educa</span>
+                  <span>Testar com Só Geografia</span>
                 </button>
               </div>
             </div>

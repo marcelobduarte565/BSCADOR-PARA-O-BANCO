@@ -54,10 +54,12 @@ export interface CrawlProgressData {
   logs: string[];
   errorMessage?: string;
   interruptedAtPages?: number;
+  stopReason?: string;
+  hasFatalPageError?: boolean;
 }
 
 export interface CrawlStreamEvent {
-  type: 'init' | 'page_start' | 'image_found' | 'image_updated' | 'images_finalized' | 'page_done' | 'log' | 'complete' | 'error';
+  type: 'init' | 'snapshot' | 'page_start' | 'image_found' | 'image_updated' | 'images_finalized' | 'page_done' | 'log' | 'complete' | 'error';
   data?: any;
   progress?: CrawlProgressData;
 }
