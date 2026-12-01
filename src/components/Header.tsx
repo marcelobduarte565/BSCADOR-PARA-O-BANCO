@@ -15,22 +15,22 @@ interface HeaderProps {
 
 export const PRESETS = [
   {
-    name: 'IBGE Educa (Educacação)',
+    name: 'IBGE Educa (Educação)',
     url: 'https://educa.ibge.gov.br/',
     desc: 'Portal IBGE para crianças, jovens e professores',
     badge: 'Sugerido pelo Usuário',
+  },
+  {
+    name: 'Só Geografia',
+    url: 'https://www.sogeografia.com.br',
+    desc: 'Portal educacional com conteúdos de Geografia',
+    badge: 'Geografia',
   },
   {
     name: 'IBGE Notícias',
     url: 'https://agenciadenoticias.ibge.gov.br/',
     desc: 'Agência de Notícias Oficial do IBGE',
     badge: 'Oficial',
-  },
-  {
-    name: 'Portal Brasil (Gov.br)',
-    url: 'https://www.gov.br/pt-br',
-    desc: 'Portal de Serviços e Notícias do Governo Federal',
-    badge: 'Governo',
   },
 ];
 

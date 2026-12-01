@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Copy, Check, ExternalLink, Maximize2, Tag, Globe, CheckSquare, Square, Download } from 'lucide-react';
+import { Copy, Check, ExternalLink, Maximize2, CheckSquare, Square, Download, Sparkles } from 'lucide-react';
 import { ExtractedImage } from '../types';
 
 interface ImageGridProps {
@@ -36,7 +36,11 @@ export const ImageGrid: React.FC<ImageGridProps> = ({
             key={img.id}
             onClick={() => onOpenModal(img)}
             className={`group bg-white border rounded-lg overflow-hidden cursor-pointer transition-all hover:shadow-md flex flex-col relative ${
-              isSelected ? 'border-indigo-600 ring-2 ring-indigo-500/20 bg-indigo-50/30' : 'border-slate-200 hover:border-indigo-300'
+              isSelected
+                ? 'border-indigo-600 ring-2 ring-indigo-500/20 bg-indigo-50/30'
+                : img.isBoilerplate
+                ? 'border-amber-300/80 opacity-75'
+                : 'border-slate-200 hover:border-indigo-300'
             }`}
           >
             {/* Selection checkbox button */}
@@ -56,15 +60,25 @@ export const ImageGrid: React.FC<ImageGridProps> = ({
             </button>
 
             {/* Type badge */}
-            <span className={`absolute top-1.5 right-1.5 z-10 px-1 py-0.2 rounded text-[9px] font-mono font-bold uppercase border shadow-2xs ${
-              img.fileType === 'PNG' ? 'bg-blue-100 text-blue-700 border-blue-200' :
-              img.fileType === 'JPG' ? 'bg-orange-100 text-orange-700 border-orange-200' :
-              img.fileType === 'SVG' ? 'bg-purple-100 text-purple-700 border-purple-200' :
-              img.fileType === 'WEBP' ? 'bg-teal-100 text-teal-700 border-teal-200' :
-              'bg-slate-100 text-slate-700 border-slate-200'
-            }`}>
-              {img.fileType}
-            </span>
+            <div className="absolute top-1.5 right-1.5 z-10 flex items-center gap-1">
+              {img.aiType && (
+                <span className="px-1 py-0.2 rounded text-[9px] font-bold uppercase bg-indigo-600 text-white shadow-2xs flex items-center gap-0.5">
+                  <Sparkles className="w-2.5 h-2.5" />
+                  {img.aiType}
+                </span>
+              )}
+              <span
+                className={`px-1 py-0.2 rounded text-[9px] font-mono font-bold uppercase border shadow-2xs ${
+                  img.fileType === 'PNG' ? 'bg-blue-100 text-blue-700 border-blue-200' :
+                  img.fileType === 'JPG' ? 'bg-orange-100 text-orange-700 border-orange-200' :
+                  img.fileType === 'SVG' ? 'bg-purple-100 text-purple-700 border-purple-200' :
+                  img.fileType === 'WEBP' ? 'bg-teal-100 text-teal-700 border-teal-200' :
+                  'bg-slate-100 text-slate-700 border-slate-200'
+                }`}
+              >
+                {img.fileType}
+              </span>
+            </div>
 
             {/* Thumbnail area */}
             <div className="h-32 bg-slate-50 flex items-center justify-center p-2 relative overflow-hidden">
@@ -77,6 +91,16 @@ export const ImageGrid: React.FC<ImageGridProps> = ({
                 loading="lazy"
                 className="max-h-full max-w-full object-contain group-hover:scale-105 transition-transform duration-200"
               />
+              {img.dimensions && (
+                <span className="absolute bottom-1 right-1 px-1 py-0.2 rounded bg-slate-900/70 text-white text-[9px] font-mono">
+                  {img.dimensions.width}×{img.dimensions.height}
+                </span>
+              )}
+              {img.isBoilerplate && (
+                <span className="absolute bottom-1 left-1 px-1 py-0.2 rounded bg-amber-100 text-amber-800 border border-amber-300 text-[9px] font-bold">
+                  Descartada
+                </span>
+              )}
               <div className="absolute inset-0 bg-indigo-950/30 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white">
                 <Maximize2 className="w-5 h-5 drop-shadow-sm" />
               </div>
@@ -88,8 +112,8 @@ export const ImageGrid: React.FC<ImageGridProps> = ({
                 <p className="font-semibold text-slate-900 truncate text-[11px]" title={img.filename}>
                   {img.filename}
                 </p>
-                <p className="text-[10px] text-slate-500 truncate mt-0.5" title={img.alt || 'Sem texto alt'}>
-                  {img.alt ? `ALT: ${img.alt}` : 'Sem texto ALT'}
+                <p className="text-[10px] text-slate-500 truncate mt-0.5" title={img.aiDescription || img.caption || img.alt || 'Sem descrição'}>
+                  {img.aiDescription || img.caption || (img.alt ? `ALT: ${img.alt}` : 'Sem texto ALT')}
                 </p>
               </div>
 

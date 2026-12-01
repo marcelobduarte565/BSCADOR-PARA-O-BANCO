@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { Header } from './components/Header';
 import { CrawlConfigPanel } from './components/CrawlConfigPanel';
 import { CrawlProgress } from './components/CrawlProgress';
@@ -8,7 +8,17 @@ import { ImageDetailModal } from './components/ImageDetailModal';
 import { StatsSummary } from './components/StatsSummary';
 import { ExportModal } from './components/ExportModal';
 import { CrawlOptions, CrawlProgressData, ExtractedImage } from './types';
-import { LayoutGrid, Table, Trash2, Globe, Sparkles, FileSpreadsheet } from 'lucide-react';
+import {
+  LayoutGrid,
+  Table,
+  Trash2,
+  Globe,
+  Sparkles,
+  FileSpreadsheet,
+  Filter,
+  Loader2,
+  AlertTriangle,
+} from 'lucide-react';
 import { User } from 'firebase/auth';
 import { initAuth, googleSignIn, clearCachedToken, logout } from './utils/googleAuth';
 
@@ -21,6 +31,10 @@ export default function App() {
     extractBackgrounds: true,
     extractSvg: true,
     mode: 'site',
+    pathPrefix: '',
+    requestDelayMs: 1000,
+    boilerplateThresholdPercent: 20,
+    minDimensionPx: 100,
   });
 
   // Crawl Progress State
@@ -37,7 +51,12 @@ export default function App() {
   // Results State
   const [images, setImages] = useState<ExtractedImage[]>([]);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-  
+  const [showContentOnly, setShowContentOnly] = useState<boolean>(true);
+
+  // On-demand Gemini Description State
+  const [isDescribing, setIsDescribing] = useState(false);
+  const [describeMessage, setDescribeMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
   // UI View state
   const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
   const [selectedImage, setSelectedImage] = useState<ExtractedImage | null>(null);
@@ -73,6 +92,24 @@ export default function App() {
     };
   }, []);
 
+  // Derived content vs discarded lists
+  const contentImages = useMemo(() => images.filter((img) => !img.isBoilerplate), [images]);
+  const discardedCount = images.length - contentImages.length;
+  const displayedImages = useMemo(
+    () => (showContentOnly ? contentImages : images),
+    [showContentOnly, contentImages, images]
+  );
+
+  // Keep selectedIds consistent with active visibility filter
+  const visibleSelectedIds = useMemo(() => {
+    const visibleSet = new Set(displayedImages.map((i) => i.id));
+    const filtered = new Set<string>();
+    selectedIds.forEach((id) => {
+      if (visibleSet.has(id)) filtered.add(id);
+    });
+    return filtered;
+  }, [displayedImages, selectedIds]);
+
   const handleGoogleLogin = async (): Promise<string | null> => {
     setIsLoggingIn(true);
     try {
@@ -107,7 +144,15 @@ export default function App() {
 
   // Handle preset selection
   const handleSelectPreset = (url: string) => {
-    setOptions((prev) => ({ ...prev, targetUrl: url }));
+    setOptions((prev) => ({
+      ...prev,
+      targetUrl: url,
+      pathPrefix: url.includes('sogeografia.com.br')
+        ? '/Conteudos/'
+        : prev.pathPrefix === '/Conteudos/'
+        ? ''
+        : prev.pathPrefix,
+    }));
   };
 
   // Stop Crawl
@@ -125,13 +170,13 @@ export default function App() {
 
   // Start Crawl
   const handleStartCrawl = () => {
-    // Reset state for new crawl
     if (eventSourceRef.current) {
       eventSourceRef.current.close();
     }
 
     setImages([]);
     setSelectedIds(new Set());
+    setDescribeMessage(null);
     setProgress({
       status: 'crawling',
       pagesCrawled: 0,
@@ -148,15 +193,16 @@ export default function App() {
       sameDomainOnly: options.sameDomainOnly.toString(),
       extractBackgrounds: options.extractBackgrounds.toString(),
       mode: options.mode,
+      pathPrefix: options.pathPrefix.trim(),
+      requestDelayMs: options.requestDelayMs.toString(),
+      boilerplateThresholdPercent: options.boilerplateThresholdPercent.toString(),
+      minDimensionPx: options.minDimensionPx.toString(),
     });
 
     const sse = new EventSource(`/api/crawl/stream?${params.toString()}`);
     eventSourceRef.current = sse;
 
-    const seenKeys = new Set<string>();
-
-    sse.addEventListener('init', (e) => {
-      const data = JSON.parse(e.data);
+    sse.addEventListener('init', () => {
       setProgress((prev) => ({
         ...prev,
         status: 'crawling',
@@ -183,16 +229,30 @@ export default function App() {
 
     sse.addEventListener('image_found', (e) => {
       const imgObj = JSON.parse(e.data) as ExtractedImage;
-      const key = `${imgObj.imageUrl}||${imgObj.pageUrl}`;
-      
-      if (!seenKeys.has(key)) {
-        seenKeys.add(key);
-        setImages((prev) => [imgObj, ...prev]);
-        
+      setImages((prev) => {
+        const next = [imgObj, ...prev];
+        setProgress((p) => ({
+          ...p,
+          totalImagesFound: next.length,
+          uniqueImagesCount: next.length,
+        }));
+        return next;
+      });
+    });
+
+    sse.addEventListener('image_updated', (e) => {
+      const updatedImg = JSON.parse(e.data) as ExtractedImage;
+      setImages((prev) => prev.map((img) => (img.id === updatedImg.id ? updatedImg : img)));
+    });
+
+    sse.addEventListener('images_finalized', (e) => {
+      const data = JSON.parse(e.data);
+      if (Array.isArray(data.images)) {
+        setImages(data.images);
         setProgress((prev) => ({
           ...prev,
-          totalImagesFound: prev.totalImagesFound + 1,
-          uniqueImagesCount: seenKeys.size,
+          totalImagesFound: data.images.length,
+          uniqueImagesCount: data.images.length,
         }));
       }
     });
@@ -208,7 +268,7 @@ export default function App() {
       eventSourceRef.current = null;
     });
 
-    sse.onerror = (err) => {
+    sse.onerror = () => {
       if (sse.readyState === EventSource.CLOSED) {
         return;
       }
@@ -221,9 +281,7 @@ export default function App() {
           logs: [
             ...prev.logs,
             `[${new Date().toLocaleTimeString('pt-BR')}] ${
-              newStatus === 'completed'
-                ? 'Varredura finalizada.'
-                : 'Conexão encerrada.'
+              newStatus === 'completed' ? 'Varredura finalizada.' : 'Conexão encerrada.'
             }`,
           ],
         };
@@ -231,6 +289,91 @@ export default function App() {
       sse.close();
       eventSourceRef.current = null;
     };
+  };
+
+  // On-demand Gemini AI description for up to 20 selected images
+  const handleDescribeSelected = async () => {
+    const selectedImgs = displayedImages.filter((i) => visibleSelectedIds.has(i.id));
+    if (selectedImgs.length === 0) return;
+
+    if (selectedImgs.length > 20) {
+      setDescribeMessage({
+        type: 'error',
+        text: `Você selecionou ${selectedImgs.length} imagens. Selecione no máximo 20 imagens por vez para descrever com IA.`,
+      });
+      return;
+    }
+
+    setIsDescribing(true);
+    setDescribeMessage(null);
+
+    try {
+      const res = await fetch('/api/describe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          imageUrls: selectedImgs.map((i) => i.imageUrl),
+        }),
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `Erro HTTP ${res.status} ao descrever imagens.`);
+      }
+
+      const resultMap = new Map<string, any>();
+      for (const item of data.results || []) {
+        if (item && item.imageUrl && !item.error) {
+          resultMap.set(item.imageUrl, item);
+        }
+      }
+
+      setImages((prev) =>
+        prev.map((img) => {
+          const ai = resultMap.get(img.imageUrl);
+          if (!ai) return img;
+          return {
+            ...img,
+            aiDescription: ai.descricao,
+            aiType: ai.tipo,
+            aiThemes: ai.temas,
+            aiSource: ai.fonte_visivel ?? null,
+          };
+        })
+      );
+
+      // Update open detail modal if needed
+      if (selectedImage && resultMap.has(selectedImage.imageUrl)) {
+        const ai = resultMap.get(selectedImage.imageUrl);
+        setSelectedImage((prev) =>
+          prev
+            ? {
+                ...prev,
+                aiDescription: ai.descricao,
+                aiType: ai.tipo,
+                aiThemes: ai.temas,
+                aiSource: ai.fonte_visivel ?? null,
+              }
+            : null
+        );
+      }
+
+      const errorsCount = (data.results || []).filter((r: any) => r.error).length;
+      setDescribeMessage({
+        type: resultMap.size > 0 ? 'success' : 'error',
+        text:
+          resultMap.size > 0
+            ? `${resultMap.size} imagem(ns) descrita(s) com IA${errorsCount > 0 ? ` (${errorsCount} falhou)` : ''}.`
+            : 'Nenhuma imagem pôde ser analisada pela IA.',
+      });
+    } catch (err: any) {
+      setDescribeMessage({
+        type: 'error',
+        text: err?.message || 'Erro ao chamar o serviço de descrição com IA.',
+      });
+    } finally {
+      setIsDescribing(false);
+    }
   };
 
   // Toggle selection
@@ -244,16 +387,17 @@ export default function App() {
   };
 
   const handleToggleSelectAll = () => {
-    if (selectedIds.size === images.length) {
+    if (visibleSelectedIds.size === displayedImages.length && displayedImages.length > 0) {
       setSelectedIds(new Set());
     } else {
-      setSelectedIds(new Set(images.map((i) => i.id)));
+      setSelectedIds(new Set(displayedImages.map((i) => i.id)));
     }
   };
 
   const handleClearImages = () => {
     setImages([]);
     setSelectedIds(new Set());
+    setDescribeMessage(null);
     setProgress((prev) => ({ ...prev, status: 'idle', totalImagesFound: 0, uniqueImagesCount: 0 }));
   };
 
@@ -290,22 +434,28 @@ export default function App() {
         )}
 
         {/* Dashboard Analytics Bar */}
-        {images.length > 0 && <StatsSummary images={images} />}
+        {images.length > 0 && (
+          <StatsSummary
+            images={displayedImages}
+            contentCount={contentImages.length}
+            discardedCount={discardedCount}
+          />
+        )}
 
         {/* Extracted Images Toolbar & Main Section */}
         {images.length > 0 ? (
           <div className="space-y-3">
             
-            {/* View Mode & Actions Header */}
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 bg-white border border-slate-200 p-2.5 rounded-xl shadow-2xs">
+            {/* View Mode, Content Filter Toggle & Actions Header */}
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 bg-white border border-slate-200 p-2.5 rounded-xl shadow-2xs">
               
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <span className="text-[11px] font-bold text-slate-700 uppercase tracking-wider pl-1">
-                  Exibição ({images.length} Imagens)
+                  Exibição ({displayedImages.length})
                 </span>
                 
                 {/* View Mode Toggle */}
-                <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg border border-slate-200 ml-2">
+                <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg border border-slate-200">
                   <button
                     onClick={() => setViewMode('table')}
                     className={`px-2.5 py-1 rounded text-xs font-semibold transition-all flex items-center gap-1 ${
@@ -329,20 +479,64 @@ export default function App() {
                     <span>Galeria</span>
                   </button>
                 </div>
+
+                {/* Toggle: Mostrar só imagens de conteúdo + contador */}
+                <label className="inline-flex items-center gap-2 px-2.5 py-1 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg cursor-pointer select-none text-xs">
+                  <input
+                    type="checkbox"
+                    checked={showContentOnly}
+                    onChange={(e) => setShowContentOnly(e.target.checked)}
+                    className="rounded text-indigo-600 border-slate-300 focus:ring-indigo-500"
+                  />
+                  <Filter className="w-3 h-3 text-indigo-600" />
+                  <span className="font-semibold text-slate-700">Mostrar só imagens de conteúdo</span>
+                  <span className="font-mono text-[11px] text-slate-500 bg-white px-1.5 py-0.2 rounded border border-slate-200">
+                    {contentImages.length} de conteúdo / {discardedCount} descartadas
+                  </span>
+                </label>
               </div>
 
               {/* Action Buttons */}
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={handleDescribeSelected}
+                  disabled={isDescribing || visibleSelectedIds.size === 0 || visibleSelectedIds.size > 20}
+                  title={
+                    visibleSelectedIds.size === 0
+                      ? 'Selecione de 1 a 20 imagens na lista para descrever com IA'
+                      : visibleSelectedIds.size > 20
+                      ? 'Selecione no máximo 20 imagens por vez'
+                      : 'Gerar descrição, tipo e temas geográficos com Gemini'
+                  }
+                  className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold text-xs rounded-lg transition-colors shadow-xs flex items-center gap-1.5"
+                >
+                  {isDescribing ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {isDescribing ? 'Descrevendo...' : 'Descrever selecionadas com IA'}
+                  </span>
+                  {visibleSelectedIds.size > 0 && (
+                    <span className="bg-indigo-800 text-white text-[10px] px-1.5 py-0.2 rounded font-mono font-bold">
+                      {visibleSelectedIds.size}/20
+                    </span>
+                  )}
+                </button>
+
                 <button
                   type="button"
                   onClick={() => setShowExportModal(true)}
-                  className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs rounded-lg transition-colors shadow-xs flex items-center gap-1.5"
+                  disabled={displayedImages.length === 0}
+                  className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-semibold text-xs rounded-lg transition-colors shadow-xs flex items-center gap-1.5"
                 >
                   <FileSpreadsheet className="w-3.5 h-3.5" />
                   <span>Exportar / Sheets</span>
-                  {selectedIds.size > 0 && (
+                  {visibleSelectedIds.size > 0 && (
                     <span className="bg-emerald-800 text-white text-[10px] px-1.5 py-0.2 rounded font-mono font-bold">
-                      {selectedIds.size}
+                      {visibleSelectedIds.size}
                     </span>
                   )}
                 </button>
@@ -361,19 +555,36 @@ export default function App() {
 
             </div>
 
+            {describeMessage && (
+              <div
+                className={`px-3 py-2 rounded-lg border text-xs flex items-center gap-2 ${
+                  describeMessage.type === 'success'
+                    ? 'bg-indigo-50 border-indigo-200 text-indigo-800'
+                    : 'bg-rose-50 border-rose-200 text-rose-800'
+                }`}
+              >
+                {describeMessage.type === 'success' ? (
+                  <Sparkles className="w-4 h-4 text-indigo-600 shrink-0" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                )}
+                <span>{describeMessage.text}</span>
+              </div>
+            )}
+
             {/* Render View Table or Grid */}
             {viewMode === 'table' ? (
               <ImageTable
-                images={images}
-                selectedIds={selectedIds}
+                images={displayedImages}
+                selectedIds={visibleSelectedIds}
                 onToggleSelect={handleToggleSelect}
                 onToggleSelectAll={handleToggleSelectAll}
                 onOpenModal={setSelectedImage}
               />
             ) : (
               <ImageGrid
-                images={images}
-                selectedIds={selectedIds}
+                images={displayedImages}
+                selectedIds={visibleSelectedIds}
                 onToggleSelect={handleToggleSelect}
                 onOpenModal={setSelectedImage}
               />
@@ -388,17 +599,21 @@ export default function App() {
                 <Globe className="w-7 h-7" />
               </div>
               <h2 className="text-base font-bold text-slate-900 mb-1">
-                Pronto para Extrair Imagens do Site
+                Banco de Imagens Educacionais de Geografia
               </h2>
               <p className="text-xs text-slate-600 max-w-md mx-auto mb-5 leading-relaxed">
-                Digite a URL do site desejado (ex: <strong>https://educa.ibge.gov.br/</strong>) e clique em <strong>Iniciar Busca</strong>. O robô varrerá todas as subpáginas acessíveis e extrairá as imagens e URLs em formato de tabela.
+                Digite a URL do site educativo (ex: <strong>https://www.sogeografia.com.br</strong> com caminho <code>/Conteudos/</code> ou <strong>https://educa.ibge.gov.br/</strong>) para extrair mapas, gráficos, fotos e esquemas filtrando automaticamente logos e ícones.
               </p>
 
               <div className="flex items-center justify-center gap-2 flex-wrap">
                 <button
                   type="button"
                   onClick={() => {
-                    setOptions((prev) => ({ ...prev, targetUrl: 'https://educa.ibge.gov.br/' }));
+                    setOptions((prev) => ({
+                      ...prev,
+                      targetUrl: 'https://educa.ibge.gov.br/',
+                      pathPrefix: '',
+                    }));
                     setTimeout(handleStartCrawl, 100);
                   }}
                   className="px-4 py-2 bg-emerald-500 hover:bg-emerald-600 text-white font-semibold text-xs uppercase tracking-wider rounded transition-colors shadow-xs flex items-center gap-1.5"
@@ -422,8 +637,8 @@ export default function App() {
       {/* Export Options Modal */}
       {showExportModal && (
         <ExportModal
-          images={images}
-          selectedIds={selectedIds}
+          images={displayedImages}
+          selectedIds={visibleSelectedIds}
           onClose={() => setShowExportModal(false)}
           googleUser={googleUser}
           googleToken={googleToken}
@@ -436,7 +651,7 @@ export default function App() {
 
       {/* Footer */}
       <footer className="h-8 border-t border-slate-200 bg-slate-100 text-[10px] text-slate-500 font-medium flex items-center justify-center px-4">
-        <p>Buscador e Extrator de Imagens Web • High Density • Varrer site completo e listar imagens + URLs em tabela</p>
+        <p>Buscador e Extrator de Imagens Web • Banco de Imagens de Geografia • Filtro automático de moldura e exportação para Google Sheets</p>
       </footer>
 
     </div>

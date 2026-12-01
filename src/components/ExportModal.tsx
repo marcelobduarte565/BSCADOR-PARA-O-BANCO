@@ -194,21 +194,48 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
   // 3. Export as CSV (with Formula =IMAGE() column for Excel/Sheets)
   const handleExportCSV = () => {
-    const headers = ['Nº', 'Fórmula Imagem', 'URL da Imagem', 'Palavras-chave', 'Nome do Arquivo', 'Página de Origem', 'Título da Página', 'Texto ALT', 'Formato', 'Tag HTML'];
+    const headers = [
+      '#',
+      'Miniatura',
+      'Descrição (IA)',
+      'Tipo',
+      'Temas/Palavras-chave',
+      'Legenda',
+      'Dimensões',
+      'Nome do Arquivo',
+      'URL da Imagem',
+      'Página de origem',
+      'Título da Página',
+      'Nº de páginas onde aparece',
+      'Fonte/Crédito',
+      'Data',
+    ];
     const rows = targetImages.map((img, idx) => {
-      const kws = img.keywords?.join(', ') || '';
-      const formula = img.imageUrl.startsWith('http') ? `=IMAGE("${img.imageUrl}")` : '';
+      const mergedThemes = Array.from(
+        new Set([...(img.aiThemes || []), ...(img.keywords || [])])
+      ).join(', ');
+      const formula = img.imageUrl.startsWith('http') ? `=IMAGE("${img.imageUrl.replace(/"/g, '""')}")` : '';
+      const dims = img.dimensions ? `${img.dimensions.width}×${img.dimensions.height}` : '';
+      const tipo = img.aiType || img.fileType || '';
+      const legenda = img.caption || img.alt || '';
+      const occurrences = img.occurrences || img.pages?.length || 1;
+      const dateStr = img.foundAt ? new Date(img.foundAt).toLocaleString('pt-BR') : '';
+
       return [
         idx + 1,
         formula,
-        `"${img.imageUrl.replace(/"/g, '""')}"`,
-        `"${kws.replace(/"/g, '""')}"`,
+        `"${(img.aiDescription || '').replace(/"/g, '""')}"`,
+        `"${tipo.replace(/"/g, '""')}"`,
+        `"${mergedThemes.replace(/"/g, '""')}"`,
+        `"${legenda.replace(/"/g, '""')}"`,
+        `"${dims}"`,
         `"${img.filename.replace(/"/g, '""')}"`,
+        `"${img.imageUrl.replace(/"/g, '""')}"`,
         `"${img.pageUrl.replace(/"/g, '""')}"`,
         `"${(img.pageTitle || '').replace(/"/g, '""')}"`,
-        `"${(img.alt || '').replace(/"/g, '""')}"`,
-        `"${img.fileType}"`,
-        `"${img.tagType}"`
+        occurrences,
+        `"${(img.aiSource || '').replace(/"/g, '""')}"`,
+        `"${dateStr}"`,
       ];
     });
 

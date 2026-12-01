@@ -8,15 +8,14 @@ import {
   Eye,
   Download,
   ArrowUpDown,
-  FileSpreadsheet,
-  FileJson,
   CheckSquare,
   Square,
   ChevronLeft,
   ChevronRight,
   Maximize2,
   AlertCircle,
-  Tag
+  Tag,
+  Sparkles,
 } from 'lucide-react';
 import { ExtractedImage } from '../types';
 import { extractImageKeywords } from '../utils/keywords';
@@ -41,12 +40,11 @@ export const ImageTable: React.FC<ImageTableProps> = ({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [sortField, setSortField] = useState<'filename' | 'fileType' | 'pageUrl' | 'foundAt'>('foundAt');
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('desc');
-  
+
   // Pagination
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
 
-  // Copy helper
   const copyToClipboard = (text: string, id: string) => {
     navigator.clipboard.writeText(text);
     setCopiedId(id);
@@ -56,23 +54,45 @@ export const ImageTable: React.FC<ImageTableProps> = ({
   // Filter & Search Logic
   const filteredImages = useMemo(() => {
     return images.filter((img) => {
-      // Format filter
       if (formatFilter !== 'ALL' && img.fileType.toUpperCase() !== formatFilter) {
         return false;
       }
-      // Search term
       if (searchTerm.trim()) {
         const query = searchTerm.toLowerCase();
         const matchesFilename = img.filename.toLowerCase().includes(query);
         const matchesUrl = img.imageUrl.toLowerCase().includes(query);
-        const matchesAlt = img.alt.toLowerCase().includes(query);
+        const matchesAlt = (img.alt || '').toLowerCase().includes(query);
+        const matchesCaption = (img.caption || '').toLowerCase().includes(query);
         const matchesPage = img.pageUrl.toLowerCase().includes(query);
-        const matchesPageTitle = img.pageTitle.toLowerCase().includes(query);
-        
-        const kws = img.keywords || extractImageKeywords(img.imageUrl, img.alt, img.filename, img.pageTitle, img.tagType);
-        const matchesKeywords = kws.some(k => k.toLowerCase().includes(query));
+        const matchesPageTitle = (img.pageTitle || '').toLowerCase().includes(query);
+        const matchesAiDesc = (img.aiDescription || '').toLowerCase().includes(query);
+        const matchesAiSource = (img.aiSource || '').toLowerCase().includes(query);
 
-        return matchesFilename || matchesUrl || matchesAlt || matchesPage || matchesPageTitle || matchesKeywords;
+        const baseKws =
+          img.keywords ||
+          extractImageKeywords(
+            img.imageUrl,
+            img.alt,
+            img.filename,
+            img.pageTitle,
+            img.tagType,
+            img.nearestHeading,
+            img.caption
+          );
+        const allKws = [...(img.aiThemes || []), ...baseKws];
+        const matchesKeywords = allKws.some((k) => k.toLowerCase().includes(query));
+
+        return (
+          matchesFilename ||
+          matchesUrl ||
+          matchesAlt ||
+          matchesCaption ||
+          matchesPage ||
+          matchesPageTitle ||
+          matchesAiDesc ||
+          matchesAiSource ||
+          matchesKeywords
+        );
       }
       return true;
     });
@@ -81,9 +101,9 @@ export const ImageTable: React.FC<ImageTableProps> = ({
   // Sort Logic
   const sortedImages = useMemo(() => {
     return [...filteredImages].sort((a, b) => {
-      let valA = a[sortField] || '';
-      let valB = b[sortField] || '';
-      
+      let valA = (a[sortField] || '') as string;
+      let valB = (b[sortField] || '') as string;
+
       if (typeof valA === 'string') valA = valA.toLowerCase();
       if (typeof valB === 'string') valB = valB.toLowerCase();
 
@@ -109,7 +129,6 @@ export const ImageTable: React.FC<ImageTableProps> = ({
     }
   };
 
-  // Unique Formats List
   const formatCounts = useMemo(() => {
     const map: Record<string, number> = { ALL: images.length };
     images.forEach((img) => {
@@ -119,7 +138,8 @@ export const ImageTable: React.FC<ImageTableProps> = ({
     return map;
   }, [images]);
 
-  const allSelectedOnPage = paginatedImages.length > 0 && paginatedImages.every((img) => selectedIds.has(img.id));
+  const allSelectedOnPage =
+    paginatedImages.length > 0 && paginatedImages.every((img) => selectedIds.has(img.id));
 
   return (
     <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm flex flex-col">
@@ -137,7 +157,7 @@ export const ImageTable: React.FC<ImageTableProps> = ({
               setSearchTerm(e.target.value);
               setCurrentPage(1);
             }}
-            placeholder="Buscar por nome, URL, ALT ou título..."
+            placeholder="Buscar por tema, descrição, legenda, nome ou URL..."
             className="w-full bg-white border border-slate-300 text-slate-800 placeholder-slate-400 text-xs rounded-lg pl-8 pr-4 py-1.5 focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500"
           />
           {searchTerm && (
@@ -173,9 +193,11 @@ export const ImageTable: React.FC<ImageTableProps> = ({
                 }`}
               >
                 <span>{fmt === 'ALL' ? 'Todos' : fmt}</span>
-                <span className={`text-[10px] px-1 py-0.2 rounded font-mono ${
-                  isSelected ? 'bg-indigo-700 text-indigo-100' : 'bg-slate-100 text-slate-500'
-                }`}>
+                <span
+                  className={`text-[10px] px-1 py-0.2 rounded font-mono ${
+                    isSelected ? 'bg-indigo-700 text-indigo-100' : 'bg-slate-100 text-slate-500'
+                  }`}
+                >
                   {count}
                 </span>
               </button>
@@ -197,7 +219,7 @@ export const ImageTable: React.FC<ImageTableProps> = ({
                   type="button"
                   onClick={onToggleSelectAll}
                   className="text-slate-400 hover:text-indigo-600 transition-colors"
-                  title="Selecionar todos"
+                  title="Selecionar todos visíveis"
                 >
                   {allSelectedOnPage ? (
                     <CheckSquare className="w-4 h-4 text-indigo-600" />
@@ -210,32 +232,32 @@ export const ImageTable: React.FC<ImageTableProps> = ({
               {/* Preview Thumbnail */}
               <th className="p-2.5 w-16">Imagem</th>
 
-              {/* Filename & ALT */}
+              {/* Filename, Caption, ALT & AI Description */}
               <th
-                className="p-2.5 cursor-pointer hover:text-slate-900 transition-colors"
+                className="p-2.5 cursor-pointer hover:text-slate-900 transition-colors min-w-[220px]"
                 onClick={() => handleSort('filename')}
               >
                 <div className="flex items-center gap-1">
-                  <span>Nome & ALT</span>
+                  <span>Nome, Legenda & Descrição</span>
                   <ArrowUpDown className="w-3 h-3 text-slate-400" />
                 </div>
               </th>
 
               {/* Palavras-chave */}
-              <th className="p-2.5 min-w-[150px]">
+              <th className="p-2.5 min-w-[160px]">
                 <div className="flex items-center gap-1">
                   <Tag className="w-3 h-3 text-indigo-500" />
-                  <span>Palavras-chave</span>
+                  <span>Temas / Palavras-chave</span>
                 </div>
               </th>
 
-              {/* Format / Tag */}
+              {/* Format & Real Dimensions */}
               <th
-                className="p-2.5 cursor-pointer hover:text-slate-900 transition-colors w-24"
+                className="p-2.5 cursor-pointer hover:text-slate-900 transition-colors w-28"
                 onClick={() => handleSort('fileType')}
               >
                 <div className="flex items-center gap-1">
-                  <span>Tipo</span>
+                  <span>Tipo / Dim.</span>
                   <ArrowUpDown className="w-3 h-3 text-slate-400" />
                 </div>
               </th>
@@ -245,7 +267,7 @@ export const ImageTable: React.FC<ImageTableProps> = ({
 
               {/* Source Page URL */}
               <th
-                className="p-2.5 cursor-pointer hover:text-slate-900 transition-colors"
+                className="p-2.5 cursor-pointer hover:text-slate-900 transition-colors min-w-[180px]"
                 onClick={() => handleSort('pageUrl')}
               >
                 <div className="flex items-center gap-1">
@@ -265,23 +287,42 @@ export const ImageTable: React.FC<ImageTableProps> = ({
                 <td colSpan={8} className="p-10 text-center text-slate-500">
                   <AlertCircle className="w-7 h-7 mx-auto mb-2 text-slate-400" />
                   <p className="text-xs font-semibold text-slate-700">Nenhuma imagem encontrada.</p>
-                  <p className="text-[11px] text-slate-500 mt-0.5">Tente modificar a busca ou selecione outro formato.</p>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Tente modificar a busca, outro formato ou desative o filtro "Mostrar só imagens de conteúdo".
+                  </p>
                 </td>
               </tr>
             ) : (
               paginatedImages.map((img, idx) => {
                 const isSelected = selectedIds.has(img.id);
                 const isCopied = copiedId === img.id;
-                
-                // Fallback image source if direct fails
+
                 const proxyUrl = `/api/proxy-image?url=${encodeURIComponent(img.imageUrl)}`;
-                const keywords = img.keywords || extractImageKeywords(img.imageUrl, img.alt, img.filename, img.pageTitle, img.tagType);
+                const baseKws =
+                  img.keywords ||
+                  extractImageKeywords(
+                    img.imageUrl,
+                    img.alt,
+                    img.filename,
+                    img.pageTitle,
+                    img.tagType,
+                    img.nearestHeading,
+                    img.caption
+                  );
+                const keywords = Array.from(new Set([...(img.aiThemes || []), ...baseKws]));
+                const occurrences = img.occurrences || img.pages?.length || 1;
 
                 return (
                   <tr
                     key={img.id}
                     className={`hover:bg-indigo-50/40 border-b border-slate-100 transition-colors ${
-                      isSelected ? 'bg-indigo-50/60' : idx % 2 === 0 ? 'bg-white' : 'bg-slate-50/50'
+                      isSelected
+                        ? 'bg-indigo-50/60'
+                        : img.isBoilerplate
+                        ? 'bg-amber-50/30 opacity-80'
+                        : idx % 2 === 0
+                        ? 'bg-white'
+                        : 'bg-slate-50/50'
                     }`}
                   >
                     {/* Checkbox */}
@@ -320,15 +361,47 @@ export const ImageTable: React.FC<ImageTableProps> = ({
                       </div>
                     </td>
 
-                    {/* Filename & Alt Text */}
-                    <td className="p-2.5 max-w-xs">
-                      <div
-                        onClick={() => onOpenModal(img)}
-                        className="font-semibold text-slate-900 hover:text-indigo-600 cursor-pointer truncate"
-                        title={img.filename}
-                      >
-                        {img.filename}
+                    {/* Filename, Caption, Alt & AI Description */}
+                    <td className="p-2.5 max-w-xs space-y-0.5">
+                      <div className="flex items-center gap-1.5">
+                        <div
+                          onClick={() => onOpenModal(img)}
+                          className="font-semibold text-slate-900 hover:text-indigo-600 cursor-pointer truncate"
+                          title={img.filename}
+                        >
+                          {img.filename}
+                        </div>
+                        {img.isBoilerplate && (
+                          <span
+                            className="px-1.5 py-0.2 rounded bg-amber-100 text-amber-800 border border-amber-300 text-[9px] font-bold shrink-0"
+                            title={img.boilerplateReason || 'Moldura / descartada'}
+                          >
+                            Descartada
+                          </span>
+                        )}
                       </div>
+
+                      {img.aiDescription && (
+                        <div className="text-[11px] text-indigo-900 bg-indigo-50/70 border border-indigo-200/70 rounded px-1.5 py-1 leading-snug">
+                          <span className="inline-flex items-center gap-0.5 font-bold text-indigo-700 mr-1 text-[9px] uppercase">
+                            <Sparkles className="w-2.5 h-2.5" />
+                            {img.aiType || 'IA'}:
+                          </span>
+                          <span>{img.aiDescription}</span>
+                          {img.aiSource && (
+                            <span className="block text-[9px] text-indigo-700/80 mt-0.5">
+                              Fonte: {img.aiSource}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {img.caption && (
+                        <div className="text-[10px] text-slate-700 truncate" title={img.caption}>
+                          <span className="font-semibold text-slate-500">Legenda:</span> {img.caption}
+                        </div>
+                      )}
+
                       <div className="text-[10px] text-slate-500 truncate" title={img.alt || 'Sem ALT'}>
                         {img.alt ? (
                           <span className="text-slate-600">ALT: "{img.alt}"</span>
@@ -338,15 +411,18 @@ export const ImageTable: React.FC<ImageTableProps> = ({
                       </div>
                     </td>
 
-                    {/* Palavras-chave */}
-                    <td className="p-2.5 max-w-[200px]">
+                    {/* Palavras-chave / Temas */}
+                    <td className="p-2.5 max-w-[210px]">
                       <div className="flex flex-wrap gap-1 items-center">
                         {keywords.length > 0 ? (
                           keywords.map((kw, kIdx) => (
                             <button
                               key={kIdx}
                               type="button"
-                              onClick={() => setSearchTerm(kw)}
+                              onClick={() => {
+                                setSearchTerm(kw);
+                                setCurrentPage(1);
+                              }}
                               title={`Filtrar por "${kw}"`}
                               className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium bg-slate-100 hover:bg-indigo-100 text-slate-700 hover:text-indigo-700 border border-slate-200/80 hover:border-indigo-200 transition-colors"
                             >
@@ -359,24 +435,29 @@ export const ImageTable: React.FC<ImageTableProps> = ({
                       </div>
                     </td>
 
-                    {/* Format / Tag Type */}
+                    {/* Format / Dimensions */}
                     <td className="p-2.5">
-                      <span className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-bold uppercase ${
-                        img.fileType === 'PNG' ? 'bg-blue-100 text-blue-700' :
-                        img.fileType === 'JPG' ? 'bg-orange-100 text-orange-700' :
-                        img.fileType === 'SVG' ? 'bg-purple-100 text-purple-700' :
-                        img.fileType === 'WEBP' ? 'bg-teal-100 text-teal-700' :
-                        'bg-slate-100 text-slate-700'
-                      }`}>
+                      <span
+                        className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-bold uppercase ${
+                          img.fileType === 'PNG' ? 'bg-blue-100 text-blue-700' :
+                          img.fileType === 'JPG' ? 'bg-orange-100 text-orange-700' :
+                          img.fileType === 'SVG' ? 'bg-purple-100 text-purple-700' :
+                          img.fileType === 'WEBP' ? 'bg-teal-100 text-teal-700' :
+                          'bg-slate-100 text-slate-700'
+                        }`}
+                      >
                         {img.fileType}
                       </span>
-                      <div className="text-[9px] text-slate-400 font-mono uppercase mt-0.5">
+                      <div className="text-[10px] font-mono text-slate-700 font-semibold mt-0.5">
+                        {img.dimensions ? `${img.dimensions.width}×${img.dimensions.height}px` : '—'}
+                      </div>
+                      <div className="text-[9px] text-slate-400 font-mono uppercase">
                         &lt;{img.tagType}&gt;
                       </div>
                     </td>
 
                     {/* Image Direct URL */}
-                    <td className="p-2.5 max-w-sm">
+                    <td className="p-2.5 max-w-[220px]">
                       <div className="flex items-center gap-1 bg-slate-50 px-2 py-0.5 rounded border border-slate-200">
                         <span className="font-mono text-[11px] text-slate-700 truncate flex-1" title={img.imageUrl}>
                           {img.imageUrl}
@@ -392,18 +473,26 @@ export const ImageTable: React.FC<ImageTableProps> = ({
                       </div>
                     </td>
 
-                    {/* Source Page URL */}
+                    {/* Source Page URL + Occurrences */}
                     <td className="p-2.5 max-w-xs">
                       <a
                         href={img.pageUrl}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-indigo-600 hover:text-indigo-800 hover:underline truncate"
+                        className="inline-flex items-center gap-1 text-indigo-600 hover:text-indigo-800 hover:underline max-w-full"
                         title={img.pageTitle ? `${img.pageTitle} (${img.pageUrl})` : img.pageUrl}
                       >
                         <span className="truncate">{img.pageTitle || img.pageUrl}</span>
                         <ExternalLink className="w-3 h-3 shrink-0" />
                       </a>
+                      {occurrences > 1 && (
+                        <div
+                          className="text-[10px] text-slate-500 font-mono mt-0.5"
+                          title={(img.pages || []).map((p) => p.title || p.url).join('\n')}
+                        >
+                          Em {occurrences} páginas
+                        </div>
+                      )}
                     </td>
 
                     {/* Actions */}
