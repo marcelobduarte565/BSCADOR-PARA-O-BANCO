@@ -70,6 +70,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     return null;
   });
   const [isPickingFolder, setIsPickingFolder] = useState(false);
+  const [pickerError, setPickerError] = useState<string>('');
+  const [refreshedToken, setRefreshedToken] = useState<string | null>(null);
 
   useEffect(() => {
     try {
@@ -104,28 +106,36 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [zipProgress, setZipProgress] = useState<{ current: number; total: number }>({ current: 0, total: 0 });
 
   const handlePickFolder = async () => {
+    setPickerError('');
     setSheetError('');
-    let token = googleToken;
-    if (!token || needsAuth) {
-      try {
-        token = await onGoogleLogin();
-      } catch (err: any) {
-        setSheetExportState('error');
-        setSheetError(err?.message || 'Autenticação necessária para escolher pasta no Drive.');
-        return;
-      }
+
+    const pickerApiKey = (import.meta.env.VITE_GOOGLE_PICKER_API_KEY || '').trim();
+    if (!pickerApiKey) {
+      setPickerError('Chave do Picker não configurada');
+      setIsPickingFolder(false);
+      return;
     }
-    if (!token) return;
 
     setIsPickingFolder(true);
     try {
-      const folder = await openDriveFolderPicker(token);
-      if (folder) {
-        setSelectedFolder(folder);
+      let token = refreshedToken || googleToken;
+      if (!token || needsAuth) {
+        token = await onGoogleLogin();
+      }
+      if (!token) {
+        throw new Error('Autenticação com o Google não concluída.');
+      }
+
+      const result = await openDriveFolderPicker(token);
+      if (result.accessToken && result.accessToken !== token) {
+        setRefreshedToken(result.accessToken);
+      }
+      if (result.folder) {
+        setSelectedFolder(result.folder);
       }
     } catch (err: any) {
-      setSheetExportState('error');
-      setSheetError(err?.message || 'Erro ao abrir o seletor de pastas do Google Drive.');
+      const message = err?.message || 'Erro ao abrir o seletor de pastas do Google Drive.';
+      setPickerError(message);
     } finally {
       setIsPickingFolder(false);
     }
@@ -194,7 +204,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
   // 1. Export directly to Google Sheets via Firebase Auth OAuth token
   const handleExportGoogleSheets = async () => {
-    if (!googleToken || needsAuth) {
+    const activeToken = refreshedToken || googleToken;
+    if (!activeToken || (needsAuth && !refreshedToken)) {
       try {
         const token = await onGoogleLogin();
         if (token) {
@@ -207,7 +218,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       return;
     }
 
-    await runSheetsExport(googleToken);
+    await runSheetsExport(activeToken);
   };
 
   // 2. Download all as a .ZIP archive
@@ -493,44 +504,55 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               </div>
 
               {/* Google Picker: Escolher pasta no Drive */}
-              <div className="bg-white/90 border border-slate-200 rounded-lg p-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <FolderOpen className="w-4 h-4 text-indigo-600 shrink-0" />
-                  <span className="text-[11px] text-slate-700 truncate">
-                    {selectedFolder ? (
-                      <>
-                        Salvar em: <strong className="text-slate-900">{selectedFolder.name}</strong>
-                      </>
-                    ) : (
-                      <span>Salvar na raiz do Meu Drive</span>
-                    )}
-                  </span>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={handlePickFolder}
-                    disabled={isPickingFolder || sheetExportState === 'exporting'}
-                    className="px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-semibold text-[11px] rounded transition-colors flex items-center gap-1 disabled:opacity-50"
-                  >
-                    {isPickingFolder ? <Loader2 className="w-3 h-3 animate-spin" /> : <FolderOpen className="w-3 h-3" />}
-                    <span>{selectedFolder ? 'Trocar' : 'Escolher pasta no Drive'}</span>
-                  </button>
-                  {selectedFolder && (
+              <div className="bg-white/90 border border-slate-200 rounded-lg p-2 space-y-1.5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <FolderOpen className="w-4 h-4 text-indigo-600 shrink-0" />
+                    <span className="text-[11px] text-slate-700 truncate">
+                      {selectedFolder ? (
+                        <>
+                          Salvar em: <strong className="text-slate-900">{selectedFolder.name}</strong>
+                        </>
+                      ) : (
+                        <span>Salvar na raiz do Meu Drive</span>
+                      )}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
-                      onClick={() => setSelectedFolder(null)}
-                      disabled={sheetExportState === 'exporting'}
-                      className="px-2 py-1 bg-white hover:bg-slate-100 text-slate-500 border border-slate-200 text-[11px] rounded transition-colors"
-                      title="Voltar para a raiz do Meu Drive"
+                      onClick={handlePickFolder}
+                      disabled={isPickingFolder || sheetExportState === 'exporting'}
+                      className="px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-semibold text-[11px] rounded transition-colors flex items-center gap-1 disabled:opacity-50"
                     >
-                      Raiz
+                      {isPickingFolder ? <Loader2 className="w-3 h-3 animate-spin" /> : <FolderOpen className="w-3 h-3" />}
+                      <span>{selectedFolder ? 'Trocar' : 'Escolher pasta no Drive'}</span>
                     </button>
-                  )}
+                    {selectedFolder && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedFolder(null);
+                          setPickerError('');
+                        }}
+                        disabled={sheetExportState === 'exporting'}
+                        className="px-2 py-1 bg-white hover:bg-slate-100 text-slate-500 border border-slate-200 text-[11px] rounded transition-colors"
+                        title="Voltar para a raiz do Meu Drive"
+                      >
+                        Raiz
+                      </button>
+                    )}
+                  </div>
                 </div>
+                {pickerError && (
+                  <div className="p-2 bg-rose-50 border border-rose-200 rounded text-[11px] text-rose-700 flex items-start gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 text-rose-600 shrink-0 mt-0.5" />
+                    <span className="break-words">{pickerError}</span>
+                  </div>
+                )}
               </div>
 
-              {needsAuth || !googleToken ? (
+              {(needsAuth && !refreshedToken) || (!googleToken && !refreshedToken) ? (
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-0.5">
                   <GoogleSignInButton
                     onClick={handleGoogleSignInForExport}
